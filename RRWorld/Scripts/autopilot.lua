@@ -157,6 +157,7 @@ return function(config, util, ipc, export, mu, dispatch, curve)
 
     -- Pitch and roll in degrees from one rotation read (nil if unreadable).
     local function tilt(car)
+        if not util.alive(car) then return nil, nil end   -- XZX-65: no UFunction on a destroyed car
         local ok, rot = pcall(function() return car:K2_GetActorRotation() end)
         if not ok or rot == nil then return nil, nil end
         local ok1, pitch = pcall(function() return rot.Pitch end)

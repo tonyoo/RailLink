@@ -356,3 +356,11 @@ Unload points and unload spotting (XZX-64). Restart the game onto this RRWorld b
 270. Stop a car where it unloads well by hand and press Calibrate here: later moves stop cars at that spot, and the spot offset shows in feet.
 271. Stop spotting closes the unload spotting box. Crane / chute spotting still works as before, also while an unload session is open.
 272. Old RRWorld still running (game not restarted): each industry with inputs shows one unload point with a dashed ring at the industry centre, and the popup Position says "industry centre".
+
+Crash when deleting track (XZX-65). Restart the game onto this RRWorld build (export.lua, util.lua, autopilot.lua changed). No RailLink.exe rebuild, no map change, config.lua unchanged.
+
+273. Load a world with lots of track (e.g. Aurora Falls, about 725 tracks) and delete several track pieces, including while the map is open. Repeat for a few minutes. The game does not crash.
+274. Delete a switch and a stretch of track while a train is on autopilot with dispatch lining switches. No crash; the deleted switch disappears from the map after the next track pass (up to about 15 s).
+275. After deleting track, the map's track lines update within about 15-30 s and no deleted piece stays drawn.
+276. Switches, turntables, unload points and crane / chute spotting still show and work as before.
+277. Autopilot still engages, drives and stops as before (tilt / rotation reads unchanged for live cars).

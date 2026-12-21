@@ -492,6 +492,7 @@ return function(config, util, ipc)
     local function index_of_xyz(o, k) return o[k] end
     local function comp_pos(comp)
         if not comp then return nil end
+        if not util.alive(comp) then return nil end   -- XZX-65: no UFunction on a destroyed component
         local ok, loc = pcall(function() return comp:K2_GetComponentLocation() end)
         if not ok or loc == nil then return nil end
         local okx, x = pcall(index_of_xyz, loc, "X")
@@ -1060,7 +1061,13 @@ return function(config, util, ipc)
         end
         for i = job.i, stop do
             local obj = job.list[i]
-            local ok, row, sw = pcall(export_track, obj)
+            -- XZX-65: the pass list is kept across exports (track_chunk per export), so a track deleted by the
+            -- player meanwhile is still in it. Skip it before any read: K2_GetActorLocation on a destroyed
+            -- actor is a native UE4SS ProcessEvent crash that pcall cannot catch.
+            local ok, row, sw = false, nil, nil
+            if util.alive(obj) then
+                ok, row, sw = pcall(export_track, obj)
+            end
             if ok and row ~= nil then
                 job.rows[#job.rows + 1] = row
                 if sw then job.sw[#job.sw + 1] = obj end

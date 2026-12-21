@@ -3,6 +3,9 @@
 -- Usage: dofile(this)(scripts_dir, scenario) -> result table
 return function(scripts_dir, sc)
     local counts = { find = 0, valid = 0, fullname = 0, prop = 0, method = 0 }
+    -- XZX-65: in the game, a reflected UFunction on a destroyed actor is a native crash (pcall cannot catch it).
+    -- The mock records every such call here instead.
+    local stale_calls = {}
     local function reset_counts() for k in pairs(counts) do counts[k] = 0 end end
 
     local all = {}  -- class list name -> list of objects
@@ -11,13 +14,19 @@ return function(scripts_dir, sc)
         serial = serial + 1
         local o = { __dead = false, __addr = 0x1000 + serial * 16 }
         local full = class .. " /Game/Maps/Mainland.Mainland:PersistentLevel." .. class .. "_" .. serial
+        local function reflected(name, fn)
+            return function(...)
+                if o.__dead and o.__freed then stale_calls[#stale_calls + 1] = name .. " on destroyed " .. full end
+                return fn(...)
+            end
+        end
         local methods = {
             IsValid = function() counts.valid = counts.valid + 1; return not o.__dead end,
             GetFullName = function() counts.fullname = counts.fullname + 1; return full end,
             GetAddress = function() return o.__addr end,
             GetClass = function() return { GetFName = function() return { ToString = function() return class end } end } end,
-            K2_GetActorLocation = function() return { X = props.X or 0, Y = props.Y or 0, Z = props.Z or 0 } end,
-            K2_GetActorRotation = function() return { Yaw = props.Yaw or 0, Pitch = props.Pitch or 0, Roll = 0 } end,
+            K2_GetActorLocation = reflected("K2_GetActorLocation", function() return { X = props.X or 0, Y = props.Y or 0, Z = props.Z or 0 } end),
+            K2_GetActorRotation = reflected("K2_GetActorRotation", function() return { Yaw = props.Yaw or 0, Pitch = props.Pitch or 0, Roll = 0 } end),
         }
         return setmetatable(o, { __index = function(t, k)
             local m = methods[k]
@@ -232,6 +241,18 @@ return function(scripts_dir, sc)
         end
     end
     res.mutate = mutate
+    -- XZX-65: delete track i the way the game does. freed = the UObject memory is gone too (default): any later
+    -- UFunction call on it is recorded in mock.stale_calls and fails like the real crash would.
+    res.mock.stale_calls = stale_calls
+    res.mock.delete_track = function(i, keep_listed)
+        local o = tracks[i]
+        rawset(o, "__dead", true)
+        rawset(o, "__freed", true)
+        if not keep_listed then table.remove(tracks, i) end
+        return o
+    end
+    res.mock.tracks = tracks
+    res.mock.track_props = track_props
     res.run = function(from, to)
         for tick = from, to do
             mutate(tick)

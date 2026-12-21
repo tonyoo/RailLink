@@ -137,7 +137,13 @@ local function comps(v)
     return x, y or 0, z or 0
 end
 
+-- XZX-65: a destroyed actor must never reach a reflected UFunction (native crash, pcall cannot catch it).
+local function gone(obj)
+    return obj == nil or not M.alive(obj)
+end
+
 function M.actor_pos(obj)
+    if gone(obj) then return nil end
     local ok, loc = pcall(function() return obj:K2_GetActorLocation() end)
     if ok then
         local x, y, z = comps(loc)
@@ -151,6 +157,7 @@ function M.actor_pos(obj)
 end
 
 function M.actor_yaw(obj)
+    if gone(obj) then return nil end
     local ok, rot = pcall(function() return obj:K2_GetActorRotation() end)
     if not ok then
         ok, rot = pcall(function() return obj:GetActorRotation() end)
@@ -163,6 +170,7 @@ end
 
 -- Yaw and pitch from ONE rotation read (actor_yaw + actor_pitch read the rotation twice). nil, nil if unreadable.
 function M.actor_yaw_pitch(obj)
+    if gone(obj) then return nil, nil end
     local ok, rot = pcall(function() return obj:K2_GetActorRotation() end)
     if not ok or rot == nil then
         ok, rot = pcall(function() return obj:GetActorRotation() end)
@@ -177,6 +185,7 @@ end
 
 -- Actor pitch in degrees (positive = nose up), from the same rotation read as actor_yaw. nil if unreadable.
 function M.actor_pitch(obj)
+    if gone(obj) then return nil end
     local ok, rot = pcall(function() return obj:K2_GetActorRotation() end)
     if not ok or rot == nil then
         ok, rot = pcall(function() return obj:GetActorRotation() end)
