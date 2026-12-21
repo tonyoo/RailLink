@@ -17,6 +17,71 @@ def check(name, ok, extra=""):
 def straight(length_m, grade=0.0, n=20):
     return [[i * length_m * 100 / n, 0, -grade * i * length_m * 100 / n] for i in range(n + 1)]
 
+def polyline(verts, step=1000):
+    """verts: (x, y) in cm. Samples the polyline every `step` cm and keeps every corner."""
+    pts = [[verts[0][0], verts[0][1], 0.0]]
+    for i in range(1, len(verts)):
+        x0, y0 = verts[i - 1]
+        x1, y1 = verts[i]
+        dist = math.hypot(x1 - x0, y1 - y0)
+        n = max(1, int(round(dist / step))) if dist > 1 else 1
+        for k in range(1, n + 1):
+            t = k / n
+            pts.append([x0 + (x1 - x0) * t, y0 + (y1 - y0) * t, 0.0])
+    return pts
+
+def xy_at(pts, s):
+    if s <= 0:
+        return pts[0][0], pts[0][1]
+    acc = 0.0
+    for i in range(1, len(pts)):
+        dx, dy = pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]
+        L = math.hypot(dx, dy)
+        if acc + L >= s or i == len(pts) - 1:
+            t = 0 if L <= 0 else max(0.0, min(1.0, (s - acc) / L))
+            return pts[i - 1][0] + dx * t, pts[i - 1][1] + dy * t
+        acc += L
+    return pts[-1][0], pts[-1][1]
+
+def rem_growth(tr):
+    """How far remaining-along grew above the best seen while the run was still active (cm)."""
+    best, growth = None, 0.0
+    for p in tr:
+        if not p["active"] or p["rem"] is None:
+            continue
+        if best is None or p["rem"] < best:
+            best = p["rem"]
+        growth = max(growth, p["rem"] - best)
+    return growth
+
+def straight_grew(pts, tr, dest, margin=400):
+    """True when some active sample is farther from dest, in straight-line cm, than the first sample."""
+    def d_at(s):
+        x, y = xy_at(pts, s)
+        return math.hypot(x - dest[0], y - dest[1])
+    active = [p for p in tr if p["active"]]
+    if len(active) < 3:
+        return False, 0.0
+    ds = [d_at(p["s"]) for p in active]
+    return max(ds) > ds[0] + margin, max(ds) - ds[0]
+
+def run_auto(pts, secs, **sc):
+    """Auto-stop on pts. sc may set rev, start_cm, v0, target, tol, stop_cm, train_kg, brake_n."""
+    target = sc.pop("target", 8)
+    tol = sc.pop("tol", 400)
+    stop_at = sc.pop("stop_cm", None)
+    base = {"points": pts, "train_kg": 120000, "brake_n": 140000, "tractive_n": 90000, "rev": 0.8}
+    base.update(sc)
+    L, r = rig(base)
+    total = float(r.route_total)
+    stop = total - 400 if stop_at is None else stop_at
+    ok, msg = engage(L, r, {"action": "engage", "id": ID, "mode": "auto_stop", "target_ms": target,
+                            "points": pts, "stop_cm": stop, "tol_cm": tol,
+                            "train_mass_kg": base["train_kg"], "loco_mass_kg": 60000})
+    if ok:
+        r.run(secs)
+    return r, ok, msg, total, stop
+
 def curved_route():
     """~1.6 km: 400 m straight, a 90-degree curve (r=300 m), 300 m straight dropping 1%, an S-bend, 250 m to the stop."""
     pts = [[0, 0, 0]]
@@ -210,6 +275,78 @@ ok, msg = engage(L, r, {"action": "engage", "id": ID, "mode": "auto_stop", "targ
 r.run(60)
 st = r.ap.status()
 check("reverser set the wrong way: stops with a reason", not st.active and "moving away" in st.reason, st.reason)
+
+# ---------------------------------------------------------------- 6b. turnarounds: moving away along the route is not "moving away from the destination"
+# A loop, wye or switchback follows the route while straight-line distance to the stop grows, and the
+# return leg lies on the same rails as the outbound leg. Remaining distance is along the route. It must
+# keep falling. Backing up before the turnaround (wrong reverser) must still stop.
+def check_follow(label, pts, secs=160, **sc):
+    tol = sc.get("tol", 400)
+    r, ok, msg, total, stop = run_auto(pts, secs, **sc)
+    check("turnaround %s: engages" % label, ok, str(msg)[:140])
+    if not ok:
+        return r
+    tr = trace(r)
+    st = r.ap.status()
+    miss = r.st.s - stop
+    grew, extra = straight_grew(pts, tr, xy_at(pts, stop))
+    growth = rem_growth(tr)
+    check("turnaround %s: straight-line distance to the stop increases on the way" % label, grew, "grew %.0f cm" % extra)
+    check("turnaround %s: arrived (not a false moving-away stop)" % label,
+          st.phase == "arrived" and not st.active and "moving away" not in str(st.reason),
+          "phase %s reason %s" % (st.phase, st.reason))
+    check("turnaround %s: stopped within the stop zone" % label, abs(miss) <= tol,
+          "miss %.1f m (%s)" % (miss / 100, "past" if miss > 0 else "short"))
+    # the false stop fires once remaining grows 10 m above the best seen; a fold must not do that
+    check("turnaround %s: remaining along the route never grows by 10 m" % label, growth < 1000, "grew %.0f cm" % growth)
+    return r
+
+# exact overlap, points every 10 m: the case that used to snap back onto the outbound leg
+check_follow("switchback every 10 m", polyline([(0, 0), (12000, 0), (0, 0), (-5000, 0)], 1000))
+# one segment out and one segment back (the tie is exact for the whole return leg)
+check_follow("switchback two long segments", [[0, 0, 0], [12000, 0, 0], [0, 0, 0], [-5000, 0, 0]], secs=160)
+# wye tail: out to the points, up the tail away from the destination, back down the same tail, then on
+check_follow("wye tail out and back", polyline([(0, 0), (7000, 0), (7000, 6000), (7000, 0), (-6000, 0)], 1000))
+# return leg 20 cm beside the outbound (inside the 30 cm tie band, not the same line)
+off = polyline([(0, 0), (10000, 0)], 1000)
+off.append([10000, 20, 0])
+off.extend(polyline([(10000, 20), (0, 20), (-4000, 20)], 1000)[1:])
+check_follow("parallel return 20 cm off", off)
+# balloon: around a loop and back along the stem (the two passes are far apart in along-distance)
+check_follow("balloon loop back along the stem", polyline([
+    (0, 0), (18000, 0), (18000, 9000), (6000, 9000), (6000, 0), (0, 0), (-5000, 0)], 1500), secs=200)
+# no overlap: the path bows away from the destination, so only straight-line distance grows
+check_follow("bow away then curve back", polyline([(0, 0), (0, 18000), (30000, 18000), (30000, 0)], 2000), secs=180)
+
+def check_wrong(label, pts, secs=25, **sc):
+    start = sc.get("start_cm", 0)
+    r, ok, msg, total, stop = run_auto(pts, secs, **sc)
+    check("wrong way %s: engages" % label, ok, str(msg)[:140])
+    if not ok:
+        return
+    st = r.ap.status()
+    check("wrong way %s: stops because it is moving away" % label,
+          not st.active and "moving away" in str(st.reason), "phase %s reason %s s %.0f" % (st.phase, st.reason, r.st.s))
+    check("wrong way %s: did not run the route on to the destination" % label, r.st.s < start + 300,
+          "ended at %.0f cm (started %.0f)" % (r.st.s, start))
+
+# reverser backward on the outbound leg of a route that later folds back on itself
+check_wrong("on a switchback, from rest", polyline([(0, 0), (20000, 0), (0, 0), (-8000, 0)], 1000),
+            rev=-0.7, start_cm=6000)
+# already moving; still well before the apex, so the return pass must not be treated as progress
+check_wrong("on a switchback, already at speed", polyline([(0, 0), (20000, 0), (0, 0), (-8000, 0)], 1000),
+            rev=-0.7, start_cm=14000, v0=8, secs=15)
+# 15 m short of the apex and already moving: the return leg is within a few seconds' travel if the
+# projection jumped the fold, and must not be counted as progress
+check_wrong("15 m short of the apex, at speed", [[0, 0, 0], [20000, 0, 0], [0, 0, 0], [-8000, 0, 0]],
+            rev=-0.7, start_cm=18500, v0=8, secs=15)
+# one fast step short of the apex (8 m/s * 0.2 s = 1.6 m). Backing up must not latch onto the return.
+check_wrong("one step short of the apex", [[0, 0, 0], [20000, 0, 0], [0, 0, 0], [-8000, 0, 0]],
+            rev=-0.7, start_cm=19840, v0=8, secs=15)
+# bow with no fold: backing away is still wrong even though the path ahead bends away from the stop
+check_wrong("on a bow that leaves the straight line to the stop",
+            polyline([(0, 0), (0, 15000), (25000, 15000), (25000, 0)], 2000),
+            rev=-0.7, start_cm=4000)
 
 # ---------------------------------------------------------------- 7. engage checks / disengage / idle cost
 L, r = rig({"points": straight(2000), "rev": 0.0})

@@ -201,7 +201,14 @@ return function(config, util, ipc, export, mu, dispatch, curve)
     -- XZX-50: a route can run over the same track twice (a loop back through a switch, a balloon loop's stem), so
     -- points within 30 cm of the nearest one are ties: the one within 20 m of near (the last known position) wins,
     -- else the one closest to it; with no near (engage) the earliest along the route.
-    local function project(r, x, y, from, to, near)
+    -- expect / reach (optional): where this tick's travel puts the train if it keeps following the route
+    -- (near + speed * dt), and how far from near a candidate may be. A wye, switchback or reversing loop runs
+    -- back over the same rails, so the outbound leg and the return leg are the same point. Both sit inside the
+    -- 20 m band at the turnaround and the earlier one used to win, which made the remaining distance grow and
+    -- auto-stop say the train was moving away from the destination. The pass that matches `expect` is the one
+    -- the train is actually on. A later pass it has not reached is farther from `expect` than `reach` allows,
+    -- so backing up before the turnaround still projects onto this pass.
+    local function project(r, x, y, from, to, near, expect, reach)
         local lo, hi = math.max(1, from), math.min(r.n - 1, to)
         local best_d = nil
         for i = lo, hi do
@@ -210,6 +217,21 @@ return function(config, util, ipc, export, mu, dispatch, curve)
         end
         if best_d == nil then return nil, nil, nil end
         local tie = best_d + 30
+        -- 5 m: projection vs the distance travelled this tick (speed is sampled at the end of the step)
+        local match = 500
+        if near ~= nil and expect ~= nil then
+            local ba, bd, bs, be = nil, nil, nil, nil
+            for i = lo, hi do
+                local d, al = seg_proj(r, i, x, y)
+                if d <= tie and (reach == nil or math.abs(al - near) <= reach) then
+                    local err = math.abs(al - expect)
+                    if err <= match and (be == nil or err < be or (err == be and al > ba)) then
+                        ba, bd, bs, be = al, d, i, err
+                    end
+                end
+            end
+            if ba ~= nil then return ba, bd, bs end
+        end
         if near == nil then
             for i = lo, hi do
                 local d, al = seg_proj(r, i, x, y)
@@ -1149,7 +1171,16 @@ return function(config, util, ipc, export, mu, dispatch, curve)
             local x, y = util.actor_pos(s.car)
             if x == nil then stop(s, "loco position not readable", "safe", "disengaged", false); return end
             local r = s.route
-            local along, lat, seg = project(r, x, y, s.seg - 3, s.seg + 40, s.along)
+            -- Expect progress along the route, not a drop in straight-line distance to the stop. The route is
+            -- traced in the direction of travel, so a correct reverser increases `along` even while a loop, wye
+            -- or switchback carries the train farther from the destination and then back over the same rails.
+            local along, lat, seg
+            if s.along ~= nil then
+                local step_cm = v * dt * 100
+                along, lat, seg = project(r, x, y, s.seg - 3, s.seg + 40, s.along, s.along + step_cm, step_cm + 500)
+            else
+                along, lat, seg = project(r, x, y, s.seg - 3, s.seg + 40, s.along)
+            end
             if along == nil then stop(s, "lost the route", "safe", "disengaged", false); return end
             -- XZX-45: cruise past the end of its route: dead-reckon on (the track beyond is not known) until the
             -- whole train has passed the end, then drop the route (and its claims) and simply cruise on
@@ -1176,6 +1207,9 @@ return function(config, util, ipc, export, mu, dispatch, curve)
             end
             local auto = s.mode == "auto_stop"
             if auto then
+                -- Along the route, not straight-line. Growing from the best seen means this pass is being
+                -- driven backward (wrong reverser, or against the route). A turnaround that is part of the
+                -- route does not do that: `along` keeps increasing as the train follows it.
                 s.remaining = r.stop_at - s.along
                 if s.remaining < s.best_remaining then s.best_remaining = s.remaining end
                 if s.remaining > s.best_remaining + cfg("autopilot_away_cm", 1000) then
