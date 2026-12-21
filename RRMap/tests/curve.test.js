@@ -1,7 +1,7 @@
 // XZX-48 slow down for sharp curves, map side: node --test RRMap/tests/curve.test.js
 // curve.js (radius from the track heading over a 20 m window; joints ignored), synthetic arcs, joint mismatches,
 // the real world_tracks.json when present (RAILLINK_WORLD_TRACKS=path or %APPDATA%\RailLink\world_tracks.json),
-// the engage / curve_ahead payloads, the bridge validation, the badge text and the autopilot-ui switch and sender.
+// the engage / curve_ahead payloads, the bridge validation, the badge text and the Settings curve checkbox.
 "use strict";
 const test = require("node:test");
 const assert = require("node:assert");
@@ -337,14 +337,38 @@ test("index.html loads curve.js after route.js and before route-ui.js / autopilo
 
 // ---- autopilot-ui.js on a fake DOM ----
 function fakeDom() {
+    const ids = {};
     function node(tag) {
-        return { tagName: String(tag).toUpperCase(), children: [], className: "", textContent: "", attrs: {}, listeners: {}, disabled: false, hidden: false,
+        return { tagName: String(tag).toUpperCase(), children: [], className: "", textContent: "", attrs: {}, listeners: {},
+            disabled: false, hidden: false, checked: false, title: "", id: "", type: "",
             appendChild(c) { this.children.push(c); c.parent = this; return c; },
-            setAttribute(k, v) { this.attrs[k] = v; }, addEventListener(k, fn) { this.listeners[k] = fn; } };
+            setAttribute(k, v) { this.attrs[k] = String(v); if (k === "id") { this.id = String(v); ids[this.id] = this; } },
+            addEventListener(k, fn) { this.listeners[k] = fn; } };
     }
+    function reg(n, id) { n.id = id; ids[id] = n; return n; }
+    const hold = reg(node("input"), "ap-hold-pressure");
+    hold.type = "checkbox"; hold.checked = true;
+    const holdLabel = reg(node("label"), "ap-hold-label");
+    holdLabel.className = "color";
+    holdLabel.textContent = "Hold pressure (cutoff)";
+    holdLabel.appendChild(hold);
+    const curve = reg(node("input"), "ap-curve-slowdown");
+    curve.type = "checkbox"; curve.checked = true;
+    const curveLabel = reg(node("label"), "ap-curve-label");
+    curveLabel.className = "color";
+    curveLabel.hidden = true;
+    curveLabel.textContent = "Slow for sharp curves";
+    curveLabel.appendChild(curve);
+    const note = reg(node("p"), "ap-settings-note");
+    const box = reg(node("div"), "ap-settings");
+    box.hidden = true;
+    box.appendChild(holdLabel);
+    box.appendChild(curveLabel);
+    box.appendChild(note);
     const body = node("body");
     body.contains = () => true;
-    return { createElement: node, body: body, getElementById: () => null };
+    body.appendChild(box);
+    return { createElement: node, body: body, getElementById: (id) => ids[id] || null };
 }
 function all(n, pred, out) {
     out = out || [];
@@ -352,9 +376,14 @@ function all(n, pred, out) {
     (n.children || []).forEach((c) => all(c, pred, out));
     return out;
 }
-async function loadUi(me, autopilots, features) {
+function flip(input) {
+    input.checked = !input.checked;
+    input.listeners.change();
+}
+async function loadUi(me, autopilots, features, opts) {
+    opts = opts || {};
     const src = fs.readFileSync(path.join(__dirname, "..", "public", "autopilot-ui.js"), "utf8");
-    const sent = [], store = {};
+    const sent = [], hints = [], store = opts.store || {};
     const ls = { getItem: (k) => (k in store ? store[k] : null), setItem: (k, v) => { store[k] = String(v); } };
     const win = { RailAutopilot: AP, RailCurve: C, localStorage: ls };
     const doc = fakeDom();
@@ -366,66 +395,100 @@ async function loadUi(me, autopilots, features) {
     const frames = { L1: loco };
     const world = { t: 100, host: true, features: Object.assign({ autopilot: true, engines: true, curve: true }, features || {}), autopilots: autopilots || [] };
     const ui = win.RailAutopilotUI.create({
-        getWorld: () => world, canCommand: () => true, features: () => world.features, setHint() {},
+        getWorld: () => world, canCommand: () => opts.canCommand !== false, features: () => world.features, setHint(m) { hints.push(m); },
         frameById: (id) => frames[id] || null, consistOf: () => ({ cars: [loco, cars[1], cars[2]], lead: loco }),
         trackContext: () => ({ graph: g, stateOf: () => 0 }),
-        sendCommand: (cmd, args, opts) => { sent.push({ cmd, args, opts }); return Promise.resolve({}); },
+        sendCommand: (cmd, args, o) => { sent.push({ cmd, args, opts: o }); return Promise.resolve({}); },
     });
     await new Promise((r) => setImmediate(r));
     await new Promise((r) => setImmediate(r));
-    return { ui, doc, sent, world, store, loco };
+    return { ui, doc, sent, hints, world, store, loco };
 }
 const RUN = { active: true, id: "L1", mode: "cruise", target_ms: 13.4, phase: "cruising", loco_count: 1, curve_slowdown: true };
 
-test("loco panel: 'Slow for sharp curves' switch (needs features.curve); engage carries the preference; live toggle", async () => {
-    const { ui, doc, sent, store, world } = await loadUi({ local: true }, []);
+test("Settings: 'Slow for sharp curves' checkbox (needs features.curve); engage carries the preference; live toggle", async () => {
+    const { ui, doc, sent, hints, store, world } = await loadUi({ local: true }, []);
     const panel = doc.createElement("div");
     ui.addEnginePanel(panel, Object.assign({ id: "L1", loco: true }));
-    const sw = all(panel, (n) => n.tagName === "BUTTON" && /sharp curves/.test(n.textContent))[0];
-    assert.ok(sw, "switch shown");
-    assert.strictEqual(sw.textContent, "Slow for sharp curves: ON");
+    assert.strictEqual(all(panel, (n) => /sharp curves/.test(n.textContent || "")).length, 0, "not on the loco panel");
+    const sw = doc.getElementById("ap-curve-slowdown");
+    const label = doc.getElementById("ap-curve-label");
+    assert.strictEqual(doc.getElementById("ap-settings").hidden, false);
+    assert.strictEqual(label.hidden, false, "shown when features.curve is on");
+    assert.match(label.textContent, /Slow for sharp curves/);
+    assert.strictEqual(sw.checked, true);
+    assert.match(sw.title, /300 m/);
     const engage = all(panel, (n) => n.tagName === "BUTTON" && n.textContent === "Engage cruise")[0];
     engage.listeners.click();
     assert.strictEqual(sent[0].args.curve_slowdown, true);
-    sw.listeners.click();
+    flip(sw);
     assert.strictEqual(store["raillink.autopilot.curve"], "off");
     assert.strictEqual(sent.length, 1, "nothing sent with no train running");
+    assert.match(hints[hints.length - 1], /next cruise \/ auto-stop/);
     engage.listeners.click();
     assert.strictEqual(sent[1].args.curve_slowdown, false);
-    // running: the switch sends curve_slowdown for that train
+    // running: the checkbox follows world.json and sends curve_slowdown for that train
     world.autopilots = [Object.assign({}, RUN)];
     ui.refresh();
     sent.length = 0;
-    assert.strictEqual(sw.textContent, "Slow for sharp curves: ON", "follows the running train");
-    sw.listeners.click();
+    assert.strictEqual(sw.checked, true, "follows the running train");
+    flip(sw);
     const live = sent.filter((s) => s.args.action === "curve_slowdown");
     assert.deepStrictEqual(live[0].args, { action: "curve_slowdown", id: "L1", enabled: false });
-    assert.strictEqual(sw.textContent, "Slow for sharp curves: OFF");
-    // older RRWorld (no features.curve): no switch, no field
+    assert.strictEqual(sw.checked, false);
+    // older RRWorld (no features.curve): no control, no field
     const old = await loadUi({ local: true }, [], { curve: false });
     const p2 = old.doc.createElement("div");
     old.ui.addEnginePanel(p2, { id: "L1", loco: true });
-    assert.strictEqual(all(p2, (n) => /sharp curves/.test(n.textContent)).length, 0);
+    assert.strictEqual(all(p2, (n) => /sharp curves/.test(n.textContent || "")).length, 0);
+    assert.strictEqual(old.doc.getElementById("ap-curve-label").hidden, true);
+    assert.strictEqual(old.doc.getElementById("ap-settings").hidden, false, "hold pressure still has a section");
     all(p2, (n) => n.tagName === "BUTTON" && n.textContent === "Engage cruise")[0].listeners.click();
     assert.ok(!("curve_slowdown" in old.sent[0].args));
-    // view-only: no switch
+    // view-only: section hidden
     const vo = await loadUi({ local: false, role: "view" }, []);
     const p3 = vo.doc.createElement("div");
     vo.ui.addEnginePanel(p3, { id: "L1", loco: true });
     assert.strictEqual(all(p3, (n) => n.tagName === "BUTTON").length, 0);
+    assert.strictEqual(vo.doc.getElementById("ap-settings").hidden, true);
 });
 
-test("route panel: the switch and auto-stop carries the curves and curve_slowdown", async () => {
-    const { ui, doc, sent, loco } = await loadUi({ local: true }, []);
+test("route panel has no curve switch; auto-stop carries the curves and curve_slowdown", async () => {
+    const { ui, doc, sent } = await loadUi({ local: true }, []);
     const { route, cars } = curvyRoute();
     const tcars = [Object.assign({}, cars[0], { id: "L1" }), cars[1], cars[2]];
     const rp = doc.createElement("div");
     ui.routeExtras(rp, { route: route, trainInfo: { consist: { cars: tcars, lead: tcars[0] } } });
-    assert.strictEqual(all(rp, (n) => n.tagName === "BUTTON" && /sharp curves/.test(n.textContent)).length, 1);
+    assert.strictEqual(all(rp, (n) => /sharp curves/.test(n.textContent || "")).length, 0);
+    assert.strictEqual(doc.getElementById("ap-curve-slowdown").checked, true);
     all(rp, (n) => n.tagName === "BUTTON" && /Auto-stop at destination/.test(n.textContent))[0].listeners.click();
     assert.strictEqual(sent[0].args.mode, "auto_stop");
     assert.strictEqual(sent[0].args.curve_slowdown, true);
     assert.ok(sent[0].args.curve.some((r) => r[2] < 30000));
+});
+
+test("Settings applies curve_slowdown to every running train, and a saved off is read back", async () => {
+    const two = [
+        Object.assign({}, RUN, { id: "L1" }),
+        Object.assign({}, RUN, { id: "L2", curve_slowdown: true }),
+    ];
+    const { doc, sent } = await loadUi({ local: true }, two);
+    flip(doc.getElementById("ap-curve-slowdown"));
+    const cmds = sent.filter((s) => s.args.action === "curve_slowdown").map((s) => s.args);
+    assert.deepStrictEqual(cmds, [
+        { action: "curve_slowdown", id: "L1", enabled: false },
+        { action: "curve_slowdown", id: "L2", enabled: false },
+    ]);
+    const store = { "raillink.autopilot.curve": "off" };
+    const again = await loadUi({ local: true }, [], {}, { store: store });
+    assert.strictEqual(again.doc.getElementById("ap-curve-slowdown").checked, false);
+    const blocked = await loadUi({ local: true }, [], {}, { canCommand: false });
+    const sw = blocked.doc.getElementById("ap-curve-slowdown");
+    assert.strictEqual(sw.disabled, true);
+    sw.checked = false;
+    sw.listeners.change();
+    assert.strictEqual(blocked.sent.length, 0);
+    assert.strictEqual(sw.checked, true);
 });
 
 test("cruise with no route: the page sends curve_ahead quietly, once, and again after 400 m or when RRWorld drops it", async () => {

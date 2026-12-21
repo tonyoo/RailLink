@@ -1,6 +1,7 @@
 // XZX-36: cruise control and auto-stop controls on the map.
 //   Loco panel: target speed (mph), Engage cruise, Disengage, live status badge.
 //   Route panel: "Auto-stop at destination" (off while switches are lined against the route), status badge.
+//   Settings: "Hold pressure (cutoff)" (XZX-44) and "Slow for sharp curves" (XZX-48).
 // Only the local browser and full-control links get the buttons; view-only links see the badge.
 // The game side (RRWorld autopilot.lua) does the driving; this file only sends "autopilot" commands and shows
 // world.autopilot. Pure logic lives in autopilot.js (window.RailAutopilot).
@@ -11,6 +12,9 @@
     var KEY_TRAINS = "raillink.autopilot.mphByTrain";   // XZX-56: cruise target per train { loco id: mph }
     var KEY_HOLD = "raillink.autopilot.holdPressure";   // XZX-44: "off" = engage with the cutoff hold off
     var KEY_CURVE = "raillink.autopilot.curve";         // XZX-48: "off" = engage without slowing for sharp curves
+    // Titles match the old panel switches. Settings checkboxes use the same wording.
+    var HOLD_TITLE = "While cruise or auto-stop drives, shorten the reverser (cutoff) when the boiler pressure falls under 80% and let it back out when the pressure recovers. Never changes direction or goes through neutral; moving the reverser yourself still takes over.";
+    var CURVE_TITLE = "Brake before sharp curves so the train enters them at sqrt(1.0 m/s\u00b2 \u00d7 radius) (100 m radius: 22 mph, 50 m: 16 mph, never under 5 mph; curves wider than 300 m are ignored) and hold that speed until the last car has left the curve.";
     var AHEAD_EVERY_MS = 3000;     // XZX-48: rebuild the curve profile of a cruise with no route at most this often
     var AHEAD_MOVE_CM = 40000;     // ... and resend it once the loco is 400 m from where it was built
 
@@ -40,7 +44,8 @@
 
         fetch("/api/me", { cache: "no-store" }).then(function (r) { return r.ok ? r.json() : null; }).then(function (doc) {
             if (doc) role = { local: !!doc.local, role: doc.role || (doc.local ? "full" : "view"), known: true };
-        }).catch(function () {});
+            paintSettings();
+        }).catch(function () { paintSettings(); });
 
         function okMph(v) { v = Number(v); return isFinite(v) && v >= 2 && v <= 45 ? v : null; }
         // The target used before XZX-56 (one value for every train): the default for a train with no target of its own.
@@ -120,6 +125,127 @@
             try { localStorage.setItem(KEY_CURVE, on ? "on" : "off"); } catch (e) { /* private mode */ }
         }
         function curveOn() { var f = host.features ? host.features() : {}; return !!(f && f.curve === true && window.RailCurve); }
+        function byId(id) {
+            try { return document.getElementById(id); } catch (e) { return null; }
+        }
+        // Settings checkboxes (index.html #ap-settings). One preference for every train.
+        var settingsBox = byId("ap-settings");
+        var holdInput = byId("ap-hold-pressure");
+        var holdLabel = byId("ap-hold-label");
+        var curveInput = byId("ap-curve-slowdown");
+        var curveLabelEl = byId("ap-curve-label");
+        var holdPending = { v: null, until: 0 };
+        var curvePending = { v: null, until: 0 };
+        function uniqAutopilots(list) {
+            var seen = {}, out = [];
+            (list || []).forEach(function (e) {
+                if (!e || e.id == null) return;
+                var k = String(e.id).toUpperCase();
+                if (seen[k]) return;
+                seen[k] = true;
+                out.push(e);
+            });
+            return out;
+        }
+        // Steam trains whose autopilot reports a cutoff hold (a diesel / "no boiler" entry is left out).
+        function holdTargets() {
+            return uniqAutopilots(A.activeAutopilots(world()).filter(function (e) {
+                return typeof e.hold_pressure === "boolean" && e.cutoff_state !== "no boiler";
+            }));
+        }
+        function curveTargets() {
+            if (!curveOn()) return [];
+            return uniqAutopilots(A.activeAutopilots(world()).filter(function (e) {
+                return typeof e.curve_slowdown === "boolean";
+            }));
+        }
+        // The value the checkbox shows: a just-sent change, else the running trains when they all agree,
+        // else the saved preference. null from agreedLive means "use the preference".
+        function agreedLive(list, key, pending) {
+            var now = Date.now();
+            if (!list.length) { pending.v = null; return null; }
+            var first = list[0][key];
+            var same = list.every(function (e) { return e[key] === first; });
+            if (pending.v !== null && ((same && first === pending.v) || now > pending.until)) pending.v = null;
+            if (pending.v !== null) return pending.v;
+            if (same && typeof first === "boolean") return first;
+            return null;
+        }
+        function holdShown() {
+            var live = agreedLive(holdTargets(), "hold_pressure", holdPending);
+            return live === null ? storedHold() : live;
+        }
+        function curveShown() {
+            var live = agreedLive(curveTargets(), "curve_slowdown", curvePending);
+            return live === null ? storedCurve() : live;
+        }
+        function paintSettings() {
+            if (!settingsBox) return;
+            var show = A.canControl(role);
+            settingsBox.hidden = !show;
+            if (!show) return;
+            var why = whyNot();
+            if (holdInput) {
+                var on = holdShown();
+                if (holdInput.checked !== on) holdInput.checked = on;
+                holdInput.disabled = !!why;
+                var ht = why || HOLD_TITLE;
+                holdInput.title = ht;
+                if (holdLabel) holdLabel.title = ht;
+            }
+            if (curveLabelEl) {
+                var available = curveOn();
+                curveLabelEl.hidden = !available;
+                if (curveInput && available) {
+                    var cv = curveShown();
+                    if (curveInput.checked !== cv) curveInput.checked = cv;
+                    curveInput.disabled = !!why;
+                    var ct = why || CURVE_TITLE;
+                    curveInput.title = ct;
+                    curveLabelEl.title = ct;
+                }
+            }
+        }
+        function applyToggle(input, store, targets, pending, build, labels) {
+            var why = whyNot();
+            if (why) { host.setHint(why); paintSettings(); return; }
+            var want = !!(input && input.checked);
+            store(want);
+            if (!targets.length) {
+                pending.v = null;
+                host.setHint(labels.pref(want));
+                paintSettings();
+                return;
+            }
+            var sentN = 0, err = "";
+            targets.forEach(function (e) {
+                var built = build(e.id, want);
+                if (built.error) { err = built.error; return; }
+                sentN++;
+                send(built.args, labels.live(want));
+            });
+            if (!sentN) { host.setHint(labels.err(err || "not sent")); paintSettings(); return; }
+            pending.v = want;
+            pending.until = Date.now() + 6000;
+            paintSettings();
+        }
+        function applyHold() {
+            applyToggle(holdInput, storeHold, holdTargets(), holdPending, A.buildHoldPressure, {
+                pref: function (want) { return "Hold pressure (cutoff) " + (want ? "on" : "off") + " for the next cruise / auto-stop on a steam loco."; },
+                live: function (want) { return "Hold pressure " + (want ? "on" : "off"); },
+                err: function (msg) { return "Hold pressure: " + msg; }
+            });
+        }
+        function applyCurve() {
+            applyToggle(curveInput, storeCurve, curveTargets(), curvePending, A.buildCurveSlowdown, {
+                pref: function (want) { return "Slow for sharp curves " + (want ? "on" : "off") + " for the next cruise / auto-stop."; },
+                live: function (want) { return "Slow for sharp curves " + (want ? "on" : "off"); },
+                err: function (msg) { return "Slow for sharp curves: " + msg; }
+            });
+        }
+        if (holdInput && !holdInput._apWired) { holdInput._apWired = true; holdInput.addEventListener("change", applyHold); }
+        if (curveInput && !curveInput._apWired) { curveInput._apWired = true; curveInput.addEventListener("change", applyCurve); }
+        paintSettings();
         function frameIsSteam(id) {
             var f = host.frameById ? host.frameById(id) : null;
             return A.isSteam(f);
@@ -155,7 +281,7 @@
             var b = el("div", "ap-badge off", "");
             b.setAttribute("role", "status");
             parent.appendChild(b);
-            var entry = { node: b, id: id, dis: null, why: "", steam: null, hold: null, holdPending: null, curve: null, curvePending: null };
+            var entry = { node: b, id: id, dis: null, why: "", steam: null };
             // XZX-44: "Cutoff NN% · Boiler NN psi (of MM)" under the badge while this train's autopilot reports it
             var sl = el("div", "ap-steam", "");
             sl.hidden = true;
@@ -174,7 +300,7 @@
             if (node.textContent !== text) node.textContent = text;
             var cls = "ap-badge " + st.cls;
             if (node.className !== cls) node.className = cls;
-            // XZX-44: steam line and the hold switch
+            // XZX-44: steam line under the badge (the hold switch is in Settings)
             var e = st.entry || null;
             var stxt = e ? A.steamText(e) : "";
             // XZX-47: autofire on the same line
@@ -186,98 +312,6 @@
                 var scls = "ap-steam" + (A.steamLow(e) || (A.fireLow && A.fireLow(e)) ? " low" : "");
                 if (entry.steam.className !== scls) entry.steam.className = scls;
             }
-            if (entry.hold) {
-                var on = holdState(entry, st);
-                var lbl = A.holdLabel(on);
-                if (entry.hold.textContent !== lbl) entry.hold.textContent = lbl;
-                var hcls = "ap-toggle " + (on ? "on" : "off");
-                if (entry.hold.className !== hcls) entry.hold.className = hcls;
-                entry.hold.disabled = !!entry.why;
-                entry.hold.setAttribute("aria-pressed", on ? "true" : "false");
-            }
-            if (entry.curve) {
-                var con = curveState(entry, st);
-                var clbl = A.curveLabel(con);
-                if (entry.curve.textContent !== clbl) entry.curve.textContent = clbl;
-                var ccls = "ap-toggle " + (con ? "on" : "off");
-                if (entry.curve.className !== ccls) entry.curve.className = ccls;
-                entry.curve.disabled = !!entry.why;
-                entry.curve.setAttribute("aria-pressed", con ? "true" : "false");
-            }
-        }
-        // XZX-48: the curve switch: the running train's own setting, else the preference for the next engage
-        function curveState(entry, st) {
-            var e = st && st.active ? st.entry : null;
-            if (e && typeof e.curve_slowdown === "boolean") {
-                if (entry.curvePending !== null && (e.curve_slowdown === entry.curvePending || Date.now() > entry.curveUntil)) entry.curvePending = null;
-                return entry.curvePending !== null ? entry.curvePending : e.curve_slowdown;
-            }
-            entry.curvePending = null;
-            return storedCurve();
-        }
-        function toggleCurve(entry) {
-            if (entry.why) { host.setHint(entry.why); return; }
-            var st = A.statusForWorld(world(), entry.id, nowSec());
-            var want = !curveState(entry, st);
-            storeCurve(want);
-            var e = st.active ? st.entry : null;
-            if (e && typeof e.curve_slowdown === "boolean") {
-                var built = A.buildCurveSlowdown(e.id, want);
-                if (built.error) { host.setHint("Slow for sharp curves: " + built.error); return; }
-                entry.curvePending = want;
-                entry.curveUntil = Date.now() + 6000;
-                send(built.args, "Slow for sharp curves " + (want ? "on" : "off"));
-            } else {
-                host.setHint("Slow for sharp curves " + (want ? "on" : "off") + " for the next cruise / auto-stop.");
-            }
-            paint(entry);
-        }
-        function curveSwitch(parent, entry) {
-            if (!curveOn()) return null;
-            var row = el("div", "actions ap-curve");
-            var b = button(row, A.curveLabel(storedCurve()), function () { toggleCurve(entry); },
-                { cls: "ap-toggle", title: "Brake before sharp curves so the train enters them at sqrt(1.0 m/s² × radius) (100 m radius: 22 mph, 50 m: 16 mph, never under 5 mph; curves wider than 300 m are ignored) and hold that speed until the last car has left the curve." });
-            entry.curve = b;
-            parent.appendChild(row);
-            paint(entry);
-            return b;
-        }
-        // ON/OFF shown on the switch: the running train's own setting, else the preference for the next engage.
-        function holdState(entry, st) {
-            var e = st && st.active ? st.entry : null;
-            if (e && typeof e.hold_pressure === "boolean") {
-                if (entry.holdPending !== null && (e.hold_pressure === entry.holdPending || Date.now() > entry.holdUntil)) entry.holdPending = null;
-                return entry.holdPending !== null ? entry.holdPending : e.hold_pressure;
-            }
-            entry.holdPending = null;
-            return storedHold();
-        }
-        function toggleHold(entry) {
-            if (entry.why) { host.setHint(entry.why); return; }
-            var st = A.statusForWorld(world(), entry.id, nowSec());
-            var want = !holdState(entry, st);
-            storeHold(want);
-            var e = st.active ? st.entry : null;
-            if (e && typeof e.hold_pressure === "boolean" && e.cutoff_state !== "no boiler") {
-                var built = A.buildHoldPressure(e.id, want);
-                if (built.error) { host.setHint("Hold pressure: " + built.error); return; }
-                entry.holdPending = want;
-                entry.holdUntil = Date.now() + 6000;
-                send(built.args, "Hold pressure " + (want ? "on" : "off"));
-            } else {
-                host.setHint("Hold pressure (cutoff) " + (want ? "on" : "off") + " for the next cruise / auto-stop on a steam loco.");
-            }
-            paint(entry);
-        }
-        // The switch under the buttons (local page and full links only, steam locos only).
-        function holdSwitch(parent, entry) {
-            var row = el("div", "actions ap-hold");
-            var b = button(row, A.holdLabel(storedHold()), function () { toggleHold(entry); },
-                { cls: "ap-toggle", title: "While cruise or auto-stop drives, shorten the reverser (cutoff) when the boiler pressure falls under 80% and let it back out when the pressure recovers. Never changes direction or goes through neutral; moving the reverser yourself still takes over." });
-            entry.hold = b;
-            parent.appendChild(row);
-            paint(entry);
-            return b;
         }
         // ---- XZX-48: curve profile for a cruise with no route (the track around the loco, from this page) ----
         // Sent when RRWorld has no profile for the train (none yet, or it left the last one), when the loco is 400 m
@@ -318,6 +352,7 @@
         }
         function refresh() {
             try { aheadTick(); } catch (err) { /* never break the badges */ }
+            try { paintSettings(); } catch (err) { /* never break the badges */ }
             badges = badges.filter(function (b) { return document.body.contains(b.node); });
             badges.forEach(paint);
             multis = multis.filter(function (m) { return document.body.contains(m.node); });
@@ -434,8 +469,6 @@
                 { disabled: !!why || !st.active, title: why || "Closes the regulator and hands control back" });
             entry.why = why;
             box.appendChild(acts);
-            if (A.isSteam(item)) holdSwitch(box, entry);
-            curveSwitch(box, entry);   // XZX-48
             if (why) box.appendChild(el("p", "note small", why));
         }
 
@@ -480,8 +513,6 @@
             b1.id = "route-autostop";
             if (st.active) button(acts, "Disengage", function () { disengage(loco.id); });
             box.appendChild(acts);
-            if (loco && A.isSteam(loco)) { rentry.why = why; holdSwitch(box, rentry); }
-            if (loco) { rentry.why = why; curveSwitch(box, rentry); }   // XZX-48
             if (blocked && !warn) box.appendChild(el("p", "route-note", blocked));
             box.appendChild(el("p", "route-note", ahead
                 ? "Top speed is the cruise target from the loco panel. Set the reverser, then engage; switches are lined as the train approaches."
