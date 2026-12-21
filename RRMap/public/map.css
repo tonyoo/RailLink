@@ -603,12 +603,17 @@ body.route-picking #map { cursor: crosshair; }
 .autopilot button:disabled { opacity: 0.55; cursor: not-allowed; }
 .ap-badge { display: inline-block; padding: 2px 8px; border-radius: 10px; font-size: 12px; background: rgba(120, 130, 120, 0.25); color: var(--muted); }
 .ap-badge.on { background: rgba(63, 193, 255, 0.2); color: var(--blue-ink); }
-/* XZX-44: cutoff / boiler line and the Hold pressure switch */
+/* XZX-44: cutoff / boiler line under the autopilot badge */
 .autopilot .ap-steam { margin-top: 4px; font-size: 12px; color: var(--muted); }
 .autopilot .ap-steam.low { color: var(--warn-4); }
-.autopilot .ap-hold { margin-top: 6px; }
-.autopilot button.ap-toggle.on { border-color: var(--blue); color: var(--blue-ink); }
-.autopilot button.ap-toggle.off { opacity: 0.85; }
+/* Hold pressure and slow-for-curves live in Settings (same checkbox row as the other settings) */
+#ap-settings { margin-top: 12px; padding-top: 8px; border-top: 1px solid var(--line); }
+#ap-settings[hidden],
+#ap-settings [hidden] { display: none !important; }
+#ap-settings h3 { margin: 0 0 6px; font-size: 13px; font-weight: 600; }
+#ap-settings p { margin: 6px 0 0; font-size: 12px; }
+#ap-settings label.color input[type="checkbox"] { width: 18px; height: 18px; margin: 0; cursor: pointer; flex: none; }
+#ap-settings label.color input[type="checkbox"]:disabled { cursor: not-allowed; }
 .ap-badge.slip { background: rgba(255, 170, 60, 0.25); color: var(--slip); }
 .ap-badge.arrived { background: rgba(90, 200, 120, 0.22); color: var(--good-2); }
 .ap-badge.stopped { background: rgba(255, 120, 90, 0.2); color: var(--bad-6); }
