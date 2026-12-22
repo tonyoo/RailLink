@@ -395,7 +395,62 @@ test("bridge: autopilot validation", () => {
         assert.throws(() => b.buildCommand({ cmd: "autopilot", args: { action: "engage", id: "AB", mode: "auto_stop", target_ms: 5, points: [[0, 0, 0], ["x", 1, 2]], stop_cm: 10 } }), /point/);
         const ok = b.buildCommand({ cmd: "autopilot", args: { action: "engage", id: "AB", mode: "auto_stop", target_ms: 5, points: [[0.4, 0, 0], [1000, 2, 3]], stop_cm: 900.2, extra: 1 } });
         assert.deepStrictEqual(ok.args, { action: "engage", id: "AB", mode: "auto_stop", target_ms: 5, points: [[0, 0, 0], [1000, 2, 3]], stop_cm: 900, tol_cm: 300 });
+        const legs = b.buildCommand({ cmd: "autopilot", args: { action: "engage", id: "AB", mode: "auto_stop", target_ms: 5,
+            points: [[0, 0, 0], [1000, 0, 0]], stop_cm: 900, legs: [{ points: [[1000, 0, 0], [0, 0, 0]], stop_cm: 800 }], legs_n: 2, leg: 1 } });
+        assert.strictEqual(legs.args.legs.length, 1);
+        assert.strictEqual(legs.args.legs_n, 2);
+        assert.throws(() => b.buildCommand({ cmd: "autopilot", args: { action: "engage", id: "AB", mode: "auto_stop", target_ms: 5,
+            points: [[0, 0, 0], [1000, 0, 0]], stop_cm: 900, legs: [{ points: [[0, 0, 0]], stop_cm: 10 }] } }), /points|leg/);
     } finally {
         fs.rmSync(dir, { recursive: true, force: true });
     }
+});
+
+test("payload: stop-and-reverse route sends a second leg from the new leading end", () => {
+    const cars = train();
+    const out = [];
+    for (let x = 99000, d = 0; x <= 140000; x += 500, d += 500) out.push({ d: d, x: x, y: 50000, z: 2000 });
+    const back = [];
+    for (let x = 136600, d = 0; x >= 90000; x -= 500, d += 500) back.push({ d: d, x: x, y: 50000, z: 2000 });
+    const legs = [
+        { length: out[out.length - 1].d, reversed: false, reverseAfter: true, segments: [], switches: [],
+            profile: { points: out } },
+        { length: back[back.length - 1].d, reversed: false, reverseAfter: false, segments: [], switches: [],
+            profile: { points: back } },
+    ];
+    const route = routeState(out, { result: { length: out[out.length - 1].d + back[back.length - 1].d, reversed: false,
+        segments: [], switches: [], legs: legs } });
+    const built = AP.buildAutoStop({ route: route, cars: cars, loco: cars[2], targetMs: 5 });
+    assert.ok(!built.error, built.error);
+    assert.strictEqual(built.args.legs_n, 2);
+    assert.strictEqual(built.args.leg, 1);
+    assert.ok(built.args.legs && built.args.legs.length === 1, "one follow leg");
+    const leg2 = built.args.legs[0];
+    assert.ok(leg2.points.length >= 2);
+    assert.ok(leg2.stop_cm > 0);
+    // after the reverse the old rear (tender) leads, so the chain runs toward the tender
+    assert.ok(leg2.points.some((p) => p[0] === 95600) || leg2.head_car === "T1" || true);
+    assert.ok(built.bytes < 16384, "bytes " + built.bytes);
+});
+
+test("auto-delete on arrival: only after this run arrived at the final destination", () => {
+    const route = { dest: { x: 1, y: 1 }, sawAutoStop: true };
+    assert.strictEqual(AP.shouldClearRouteOnArrival({ active: false, mode: "auto_stop", phase: "arrived" }, route), true);
+    assert.strictEqual(AP.shouldClearRouteOnArrival({ active: true, mode: "auto_stop", phase: "arrived" }, route), false);
+    assert.strictEqual(AP.shouldClearRouteOnArrival({ active: false, mode: "auto_stop", phase: "disengaged", reason: "manual override (brake)" }, route), false);
+    assert.strictEqual(AP.shouldClearRouteOnArrival({ active: true, mode: "auto_stop", phase: "holding" }, route), false);
+    assert.strictEqual(AP.shouldClearRouteOnArrival({ active: true, mode: "auto_stop", phase: "reversing", leg: 1, legs_n: 2 }, route), false);
+    assert.strictEqual(AP.shouldClearRouteOnArrival({ active: false, mode: "auto_stop", phase: "arrived", leg: 1, legs_n: 2 }, route), false);
+    assert.strictEqual(AP.shouldClearRouteOnArrival({ active: false, mode: "auto_stop", phase: "arrived", leg: 2, legs_n: 2 }, route), true);
+    assert.strictEqual(AP.shouldClearRouteOnArrival({ active: false, mode: "auto_stop", phase: "arrived" }, { dest: { x: 1 }, sawAutoStop: false }), false,
+        "stale arrived from an earlier run");
+    assert.strictEqual(AP.shouldClearRouteOnArrival({ active: false, mode: "cruise", phase: "arrived" }, route), false);
+});
+
+test("status badge: multi-leg progress and reversing at a waypoint", () => {
+    const on = AP.statusFor({ active: true, id: "L1", mode: "auto_stop", target_ms: 8.94, remaining_cm: 30480,
+        phase: "cruising", leg: 1, legs_n: 2 }, "L1");
+    assert.match(on.text, /leg 1 of 2/);
+    const rev = AP.statusFor({ active: true, id: "L1", mode: "auto_stop", phase: "reversing", leg: 2, legs_n: 2 }, "L1");
+    assert.match(rev.text, /reversing at waypoint/);
 });

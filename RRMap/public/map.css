@@ -565,6 +565,12 @@ button.danger { background: #8a2a20; border-color: #c0392b; color: #fff; }
 .route-sw-list li.bad { color: var(--bad); font-weight: 600; }
 .route-sw-list li.unknown { color: var(--warn-2); }
 .route-sw-list li:hover { text-decoration: underline; }
+.route-vias { margin-top: 8px; }
+.route-via-list { margin: 4px 0 0; padding-left: 0; list-style: none; font-size: 12px; }
+.route-via-list li { padding: 4px 0; border-bottom: 1px solid var(--soft-line); cursor: pointer; }
+.route-via-list li.rev .via-name { color: #ff9f40; font-weight: 600; }
+.route-via-list .via-acts { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 3px; }
+.route-via-list .via-acts button { font-size: 11px; padding: 1px 6px; }
 .route-grade { margin-top: 10px; padding-top: 6px; border-top: 1px solid var(--line); }
 .route-exceed { color: var(--exceed); font-weight: 600; }
 .route-within { color: var(--good-3); }

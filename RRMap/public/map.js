@@ -4178,6 +4178,10 @@
             hideChooser();
             if (routeUI.click(sx, sy)) return;
         }
+        if (routeUI && routeUI.clickMark && routeUI.clickMark(sx, sy)) {
+            hideChooser();
+            return;
+        }
         if (!world) return;
         var hit = hitAt(sx, sy);
         if (!hit) {

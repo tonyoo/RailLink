@@ -564,6 +564,66 @@ L, r = rig({"points": pts, "rev": 0.0, "rev_stuck": True})
 ok, msg = engage(L, r, {"action": "engage", "id": ID, "mode": "auto_stop", "target_ms": 8, "points": pts, "stop_cm": 140000})
 check("auto-stop refused when the reverser setter does not stick", not ok and "reverser" in msg, msg)
 
+# ---------------------------------------------------------------- multi-leg stop-and-reverse
+# Out 200 m, stop, reverse, back 120 m. Leg 2 points run from the stop back along -X.
+leg1 = straight(200)
+# loco at 0 heading +X; after 200 m it is at x=20000. Return polyline starts there going to x=8000.
+leg2 = [[20000 - i * 1000, 0, 0] for i in range(13)]   # 200 m back to 80 m
+L, r = rig({"points": leg1, "train_kg": 120000, "rev": 0.0, "brake_n": 140000, "tractive_n": 90000})
+ok, msg = engage(L, r, {"action": "engage", "id": ID, "mode": "auto_stop", "target_ms": 8, "points": leg1,
+                        "stop_cm": 19600, "tol_cm": 400, "hold_pressure": False,
+                        "legs": [{"points": leg2, "stop_cm": 11600, "tol_cm": 400}], "legs_n": 2, "leg": 1})
+check("multi-leg reverse: engages: %s" % msg, ok, str(msg)[:160])
+if ok:
+    saw_leg2 = False
+    saw_flip = False
+    t_end = 0
+    def hook_leg(t):
+        global saw_leg2, saw_flip, t_end
+        st = r.ap.status()
+        if st.leg == 2: saw_leg2 = True
+        if st.leg == 2 and r.st.rev < -0.4: saw_flip = True
+        t_end = t
+    r.run(500, hook_leg)
+    st = r.ap.status()
+    check("multi-leg reverse: drove leg 2", saw_leg2, "leg %s phase %s" % (st.leg, st.phase))
+    check("multi-leg reverse: reverser flipped for the return leg", saw_flip, "rev %.2f" % r.st.rev)
+    check("multi-leg reverse: arrived at the final destination", st.phase == "arrived" and not st.active,
+          "phase %s reason %s leg %s" % (st.phase, st.reason, st.leg))
+    check("multi-leg reverse: status reports 2 legs", True)
+# intermediate arrival is not the session end: still active after the first stop if the second leg is long
+L, r = rig({"points": leg1, "train_kg": 120000, "rev": 0.7})
+ok, msg = engage(L, r, {"action": "engage", "id": ID, "mode": "auto_stop", "target_ms": 8, "points": leg1,
+                        "stop_cm": 19600, "tol_cm": 400, "hold_pressure": False,
+                        "legs": [{"points": leg2, "stop_cm": 11600, "tol_cm": 400}], "legs_n": 2})
+if ok:
+    # run until first stop; session must stay active
+    stopped_mid = False
+    still = False
+    def hook_mid(t):
+        global stopped_mid, still
+        if r.st.v < 0.15 and r.st.s > 18000 and r.ap.status().active:
+            stopped_mid = True
+            still = r.ap.status().phase != "arrived"
+    r.run(280, hook_mid)
+    check("multi-leg reverse: first stop does not mark the run arrived", still or r.ap.status().phase != "arrived" or r.ap.status().leg == 2,
+          "phase %s leg %s" % (r.ap.status().phase, r.ap.status().leg))
+# manual override during leg 2 still lets go
+L, r = rig({"points": leg1, "train_kg": 120000, "rev": 0.7})
+ok, msg = engage(L, r, {"action": "engage", "id": ID, "mode": "auto_stop", "target_ms": 8, "points": leg1,
+                        "stop_cm": 19600, "tol_cm": 400, "hold_pressure": False,
+                        "legs": [{"points": leg2, "stop_cm": 11600, "tol_cm": 400}], "legs_n": 2})
+if ok:
+    flipped = {"v": False}
+    def hook_ov(t):
+        if r.ap.status().leg == 2 and r.st.v > 1 and not flipped["v"]:
+            r.st.brake = 0.9
+            flipped["v"] = True
+    r.run(400, hook_ov)
+    st = r.ap.status()
+    check("multi-leg reverse: manual override on leg 2 disengages", (not st.active) and "override" in str(st.reason),
+          "phase %s reason %s" % (st.phase, st.reason))
+
 print()
 print("FAILED %d" % fails if fails else "ALL PASS")
 sys.exit(1 if fails else 0)

@@ -246,6 +246,72 @@ test("imperial units: feet below half a mile, miles above", () => {
     assert.strictEqual(R.fmtFt(30.48 * 1234), "1,234 ft");
 });
 
+test("pass-through waypoint: steers the route onto the siding and stitches the hops", () => {
+    // Main A-S1-M-S2-B, siding S1-C-D-S2. Dest on B; waypoint on C forces the siding.
+    const toe1 = { x: 10000, y: 0 }, dir = { x: 1, y: 0 };
+    const br1 = branchPoint(toe1, dir);
+    const tracks = [
+        piece("A", "Track", { x: 0, y: 0 }, toe1, { end1: "S1" }),
+        rightSwitch("S1", toe1, dir, { start1: "A", end1: "M", end2: "C" }, 0),
+        piece("M", "Track", { x: 11879, y: 0 }, { x: 30000, y: 0 }, { start1: "S1", end1: "S2" }),
+        // S2 faces west so the siding trails in and the train continues east onto B
+        rightSwitch("S2", { x: 31879, y: 0 }, { x: -1, y: 0 }, { start1: "B", end1: "M", end2: "D" }, 0),
+        piece("B", "Track", { x: 31879, y: 0 }, { x: 50000, y: 0 }, { start1: "S2" }),
+        piece("C", "Track", br1, { x: 20000, y: 3000 }, { start1: "S1", end1: "D" }),
+        piece("D", "Track", { x: 20000, y: 3000 }, branchPoint({ x: 31879, y: 0 }, { x: -1, y: 0 }), { start1: "C", end1: "S2" }),
+    ];
+    const g = R.buildGraph(tracks);
+    const from = { x: 2000, y: 0, hx: 1, hy: 0 };
+    const direct = R.routeVia(g, from, { x: 45000, y: 0 }, { allowReverse: true });
+    assert.ok(!direct.error, direct.error);
+    assert.ok(direct.segments.some((s) => s.id === "M"), "without a waypoint the main is shorter");
+    const via = R.routeVia(g, from, { x: 45000, y: 0 }, { allowReverse: true, waypoints: [{ x: 18000, y: 3000 }] });
+    assert.ok(!via.error, via.error);
+    assert.ok(via.segments.some((s) => s.id === "C"), "waypoint on the siding: " + via.segments.map((s) => s.id).join(","));
+    assert.ok(via.segments.some((s) => s.id === "B"), "still reaches the destination");
+    assert.strictEqual(via.legs.length, 1, "pass-through stays one driving leg");
+    assert.ok(via.switches.length >= 2);
+    const plan = R.switchPlan(via, () => 0);
+    assert.ok(plan.switches.length >= 2);
+    const prof = R.gradeProfile(g, via, {});
+    assert.ok(prof.points.length >= 2);
+    assert.ok(Math.abs(prof.length - via.length) < 200, "stitched profile length " + prof.length + " vs " + via.length);
+});
+
+test("stop-and-reverse waypoint: two driving legs, consist length sets the new leading end", () => {
+    const tracks = [
+        piece("A", "Track", { x: 0, y: 0 }, { x: 20000, y: 0 }, { end1: "B" }),
+        piece("B", "Track", { x: 20000, y: 0 }, { x: 40000, y: 0 }, { start1: "A" }),
+    ];
+    const g = R.buildGraph(tracks);
+    const from = { x: 5000, y: 0, hx: 1, hy: 0 };
+    const rev = R.routeVia(g, from, { x: 8000, y: 0 }, {
+        allowReverse: true, trainCm: 2000,
+        waypoints: [{ x: 35000, y: 0, reverse: true }],
+    });
+    assert.ok(!rev.error, rev.error);
+    assert.strictEqual(rev.legs.length, 2);
+    assert.strictEqual(rev.legs[0].reverseAfter, true);
+    assert.strictEqual(rev.legs[1].reverseAfter, false);
+    assert.ok(rev.legs[0].length > 25000, "leg 1 runs out to the reverse point: " + rev.legs[0].length);
+    // after reversing, the new leading end is 20 m back from the waypoint, then on to x=8000
+    assert.ok(rev.legs[1].length > 20000 && rev.legs[1].length < 30000, "leg 2 length " + rev.legs[1].length);
+    const back = R.walkBackFromEnd(g, rev.legs[0], 2000);
+    assert.ok(back, "new leading end");
+    assert.ok(Math.abs(back.x - 33000) < 50, "20 m back from the 350 m waypoint: " + back.x);
+    assert.strictEqual(back.dir, -R.arriveDir(rev.legs[0]));
+});
+
+test("routeVia with no waypoints matches routeFrom", () => {
+    const g = R.buildGraph(yard());
+    const from = { x: 5000, y: 0, hx: 1, hy: 0 };
+    const a = R.routeFrom(g, from, { x: 25000, y: 2700 }, { allowReverse: true });
+    const b = R.routeVia(g, from, { x: 25000, y: 2700 }, { allowReverse: true });
+    assert.ok(!a.error && !b.error);
+    assert.deepStrictEqual(b.segments.map((s) => s.id), a.segments.map((s) => s.id));
+    assert.strictEqual(b.legs.length, 1);
+});
+
 // ---- real snapshot ----
 function snapshotPath() {
     if (process.env.RAILLINK_WORLD_TRACKS) return process.env.RAILLINK_WORLD_TRACKS;

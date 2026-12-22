@@ -138,6 +138,17 @@
     function buildAutoStop(o) {
         var route = o.route, cars = o.cars || [], loco = o.loco;
         if (!route || !route.result || route.result.error) return { error: "trace a route first" };
+        // Multi-leg (stop-and-reverse): drive the first leg now; later legs ride in args.legs.
+        if (!o._leg && route.result.legs && route.result.legs.length > 1) {
+            var first = route.result.legs[0];
+            if (!first.profile || !first.profile.points) return { error: "route profile not ready" };
+            o = { route: syntheticLegRoute(route, first, !!first.reversed), cars: cars, loco: loco,
+                targetMs: o.targetMs, tolCm: o.tolCm, dispatch: o.dispatch, lineAhead: o.lineAhead,
+                curve: o.curve, holdPressure: o.holdPressure, curveSlowdown: o.curveSlowdown,
+                maxPoints: Math.max(40, Math.floor((o.maxPoints || MAX_POINTS) / route.result.legs.length)),
+                _leg: true, _full: route };
+            route = o.route;
+        }
         var warn = misalignedWarning(route.plan);
         if (warn && !(o.dispatch && o.lineAhead !== false)) return { error: warn };
         // XZX-50: allowed when RRWorld lines each pass as the train approaches (it waits for the train to clear the first)
@@ -203,8 +214,119 @@
             Object.keys(rb.args).forEach(function (k) { args[k] = rb.args[k]; });
             args.stop_cm = Math.round(stop);
         }
-        return { args: args, chainCm: chainLen, stopCm: stop, simplifyCm: rb ? rb.simplifyCm : fit.tol, bytes: JSON.stringify(args).length,
+        var built = { args: args, chainCm: chainLen, stopCm: stop, simplifyCm: rb ? rb.simplifyCm : fit.tol, bytes: JSON.stringify(args).length,
             switches: rb ? rb.args.switches.length : 0 };
+        if (o._full && o._full.result && o._full.result.legs && o._full.result.legs.length > 1) {
+            var extra = buildFollowLegs({ route: o._full, cars: o.cars, loco: o.loco, targetMs: o.targetMs, tolCm: o.tolCm,
+                dispatch: o.dispatch, lineAhead: o.lineAhead, curve: o.curve, holdPressure: o.holdPressure,
+                curveSlowdown: o.curveSlowdown, maxPoints: o.maxPoints }, o._full.result.legs);
+            if (extra.error) return extra;
+            args.legs = extra.legs;
+            args.leg = 1;
+            args.legs_n = o._full.result.legs.length;
+            built.bytes = JSON.stringify(args).length;
+            built.legs = extra.legs.length + 1;
+        }
+        return built;
+    }
+
+    // Place the consist along a finished leg: leading end at the profile end, others back along the path.
+    function pointFromEnd(pts, backCm) {
+        if (!pts || !pts.length) return null;
+        var left = Math.max(0, backCm || 0);
+        for (var i = pts.length - 1; i > 0; i--) {
+            var L = dist2d(pts[i], pts[i - 1]);
+            if (L >= left) {
+                var t = L > 0 ? left / L : 0;
+                return { x: pts[i].x + (pts[i - 1].x - pts[i].x) * t, y: pts[i].y + (pts[i - 1].y - pts[i].y) * t,
+                    z: (num(pts[i].z) || 0) + ((num(pts[i - 1].z) || 0) - (num(pts[i].z) || 0)) * t };
+            }
+            left -= L;
+        }
+        return { x: pts[0].x, y: pts[0].y, z: num(pts[0].z) || 0 };
+    }
+    function travelOrder(cars, reversed) {
+        var list = (cars || []).slice();
+        if (reversed) list.reverse();
+        return list;
+    }
+    function predictCars(profile, cars) {
+        var pts = profile && profile.points;
+        var list = (cars || []).slice();
+        if (!pts || pts.length < 2 || !list.length) return list;
+        var acc = 0, out = [];
+        for (var i = 0; i < list.length; i++) {
+            if (i) acc += (list[i] && list[i - 1] && list[i].x != null && list[i - 1].x != null)
+                ? dist2d(list[i], list[i - 1]) : 1500;
+            var p = pointFromEnd(pts, acc);
+            var c = {};
+            Object.keys(list[i] || {}).forEach(function (k) { c[k] = list[i][k]; });
+            if (p) { c.x = p.x; c.y = p.y; c.z = p.z; }
+            out.push(c);
+        }
+        return out;
+    }
+    function planForLeg(route, leg) {
+        var ids = {};
+        ((leg && leg.switches) || []).forEach(function (sw) { ids[String(sw.id)] = true; });
+        var src = (route.plan && route.plan.switches) || [];
+        var switches = src.filter(function (s) { return ids[String(s.id)]; });
+        if (!switches.length) {
+            switches = ((leg && leg.switches) || []).map(function (sw) {
+                return { id: sw.id, cmdId: sw.id, required: sw.required, aligned: true, unknown: false };
+            });
+        }
+        var mis = switches.filter(function (s) { return s.aligned === false; });
+        return { switches: switches, aligned: switches.length - mis.length, misaligned: mis,
+            conflicts: (route.plan && route.plan.conflicts) || [], commands: [] };
+    }
+    function syntheticLegRoute(route, leg, reversed) {
+        return {
+            flip: route.flip, dest: route.dest, lineAhead: route.lineAhead,
+            result: { length: leg.length, reversed: !!reversed, segments: leg.segments || [], switches: leg.switches || [],
+                legs: null },
+            plan: planForLeg(route, leg),
+            profile: leg.profile, curve: leg.curve
+        };
+    }
+    function buildFollowLegs(o, legs) {
+        var cars = o.cars || [];
+        var extra = [];
+        var n = legs.length;
+        var budget = Math.max(40, Math.floor((o.maxPoints || MAX_POINTS) / n));
+        for (var i = 0; i < n; i++) {
+            var travel = travelOrder(cars, !!legs[i].reversed);
+            var placed = predictCars(legs[i].profile, travel);
+            if (i === n - 1) break;
+            if (!legs[i].reverseAfter) { cars = placed; continue; }
+            var nextCars = placed.slice().reverse();
+            var next = legs[i + 1];
+            if (!next.profile || !next.profile.points || next.profile.points.length < 2) return { error: "route profile not ready" };
+            var locoId = o.loco && o.loco.id;
+            var loco = null;
+            for (var k = 0; k < nextCars.length; k++) if (nextCars[k] && nextCars[k].id === locoId) { loco = nextCars[k]; break; }
+            if (!loco) loco = o.loco;
+            var built = buildAutoStop({
+                route: syntheticLegRoute(o.route, next, false), cars: nextCars, loco: loco,
+                targetMs: o.targetMs, tolCm: o.tolCm, dispatch: o.dispatch, lineAhead: o.lineAhead,
+                curve: o.curve, holdPressure: o.holdPressure, curveSlowdown: o.curveSlowdown,
+                maxPoints: budget, _leg: true
+            });
+            if (built.error) return { error: "leg " + (i + 2) + ": " + built.error };
+            extra.push(built.args);
+            cars = nextCars;
+        }
+        return { legs: extra };
+    }
+
+    // Clear the map route only after this run's auto-stop arrived at the final destination.
+    function shouldClearRouteOnArrival(ap, route) {
+        if (!route || !route.sawAutoStop || !route.dest) return false;
+        if (!ap || ap.active) return false;
+        if (ap.mode !== "auto_stop") return false;
+        if (ap.phase !== "arrived") return false;
+        if (ap.legs_n != null && ap.leg != null && Number(ap.leg) < Number(ap.legs_n)) return false;
+        return true;
     }
 
     // XZX-45: withRoute = { route, cars, loco, lineAhead } sends the train's route along (cruise then lines the
@@ -218,7 +340,12 @@
         if (typeof holdPressure === "boolean") args.hold_pressure = holdPressure;   // XZX-44
         if (opts && typeof opts.curveSlowdown === "boolean") args.curve_slowdown = opts.curveSlowdown;   // XZX-48
         if (withRoute && Dsp()) {
-            var rb = Dsp().buildRoute({ route: withRoute.route, cars: withRoute.cars, loco: withRoute.loco, lineAhead: withRoute.lineAhead !== false, extraBytes: 200,
+            var cruiseRoute = withRoute.route;
+            if (cruiseRoute && cruiseRoute.result && cruiseRoute.result.legs && cruiseRoute.result.legs.length > 1) {
+                var leg0 = cruiseRoute.result.legs[0];
+                cruiseRoute = syntheticLegRoute(cruiseRoute, leg0, !!leg0.reversed);
+            }
+            var rb = Dsp().buildRoute({ route: cruiseRoute, cars: withRoute.cars, loco: withRoute.loco, lineAhead: withRoute.lineAhead !== false, extraBytes: 200,
                 curve: withRoute.curve !== false });   // XZX-48
             if (rb.error) return { error: rb.error };
             Object.keys(rb.args).forEach(function (k) { args[k] = rb.args[k]; });
@@ -338,13 +465,15 @@
             var parts = [mode];
             if (ap.target_ms != null) parts.push(Math.round(msToMph(ap.target_ms)) + " mph");
             if (ap.mode === "auto_stop" && ap.remaining_cm != null) parts.push(fmtFeet(Math.max(0, ap.remaining_cm)) + " to go");
+            if (ap.legs_n > 1 && ap.leg != null) parts.push("leg " + ap.leg + " of " + ap.legs_n);
             if (ap.loco_count > 1) parts.push(ap.loco_count + " locos");   // XZX-37: MU train driven as one
             // XZX-45: a held train says why ("Holding short for Loco 12")
             var held = (ap.phase === "holding" || ap.holding_for || ap.hold_reason) && Dsp() ? Dsp().holdText(ap, nameOf) : "";
             var curve = held ? "" : curveText(ap);   // XZX-48
             // XZX-63: air brakes still bleeding off after the autopilot released them
             var rel = !held && ap.phase === "releasing brakes" ? releaseText(ap) : "";
-            parts.push(held || curve || rel || ap.phase || "");
+            var revPhase = ap.phase === "reversing" ? ("reversing at waypoint" + (ap.leg != null ? " (leg " + ap.leg + ")" : "")) : "";
+            parts.push(held || curve || rel || revPhase || ap.phase || "");
             return { active: true, text: parts.filter(Boolean).join(" \u00b7 "), cls: ap.phase === "slip" ? "slip" : (held ? "hold" : (curve ? "curve" : "on")),
                 holding: !!held, curve: !!curve };
         }
@@ -428,7 +557,7 @@
         MPH_PER_MS: MPH_PER_MS, MAX_POINTS: MAX_POINTS, SIMPLIFY_CM: SIMPLIFY_CM,
         msToMph: msToMph, mphToMs: mphToMs, simplify: simplify, fitPoints: fitPoints, polyLength: polyLength,
         pickLoco: pickLoco, misalignedWarning: misalignedWarning, canControl: canControl,
-        travelPrep: travelPrep,
+        travelPrep: travelPrep, predictCars: predictCars, shouldClearRouteOnArrival: shouldClearRouteOnArrival,
         buildAutoStop: buildAutoStop, buildCruise: buildCruise, statusFor: statusFor, fmtFeet: fmtFeet,
         isSteam: isSteam, steamText: steamText, steamLow: steamLow, fireText: fireText, fireLow: fireLow, buildHoldPressure: buildHoldPressure, holdLabel: holdLabel,
         buildCurveSlowdown: buildCurveSlowdown, curveLabel: curveLabel, curveText: curveText, buildCurveAhead: buildCurveAhead   // XZX-48
