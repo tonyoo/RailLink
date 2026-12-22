@@ -99,9 +99,9 @@ test("pathfinding: destination behind the train only with allowReverse, flagged 
     assert.ok(Math.abs(ahead.length - 5000) < 2);
 });
 
-test("pathfinding: destination behind prefers backing over a long way round; Flip still routes from the other end", () => {
+function loopTracks() {
     // Line W-M-E plus a long loop E -> north -> west -> south back to W.
-    const tracks = [
+    return [
         piece("W", "Track", { x: 0, y: 0 }, { x: 10000, y: 0 }, { end1: "M", start1: "L3" }),
         piece("M", "Track", { x: 10000, y: 0 }, { x: 30000, y: 0 }, { start1: "W", end1: "E" }),
         piece("E", "Track", { x: 30000, y: 0 }, { x: 40000, y: 0 }, { start1: "M", end1: "L1" }),
@@ -109,18 +109,48 @@ test("pathfinding: destination behind prefers backing over a long way round; Fli
         piece("L2", "Track", { x: 40000, y: 20000 }, { x: 0, y: 20000 }, { start1: "L1", end1: "L3" }),
         piece("L3", "Track", { x: 0, y: 20000 }, { x: 0, y: 0 }, { start1: "L2", end1: "W" }),
     ];
-    const g = R.buildGraph(tracks);
+}
+function assertLegDrivable(g, path, label) {
+    assert.ok(path && !path.error, (path && path.error) || label);
+    const legs = path.legs && path.legs.length ? path.legs : [path];
+    legs.forEach((leg, i) => {
+        assert.ok(R.pathContinuous(g, leg), label + " leg " + (i + 1) + " is continuous and one-way");
+        const segs = leg.segments || [];
+        for (let k = 1; k < segs.length; k++) {
+            const a = segs[k - 1], b = segs[k];
+            const geoA = g.geoms[a.geom], geoB = g.geoms[b.geom];
+            const pa = R.curveAt(geoA.g, a.tb), pb = R.curveAt(geoB.g, b.ta);
+            assert.ok(Math.hypot(pa.x - pb.x, pa.y - pb.y) < 80, label + " gap at joint " + k);
+        }
+    });
+}
+
+test("pathfinding: destination behind takes a forward loop so the engine stays in front; Flip still routes from the other end", () => {
+    const g = R.buildGraph(loopTracks());
     const from = { x: 20000, y: 0, hx: 1, hy: 0 };   // on M heading east
-    const back = R.routeFrom(g, from, { x: 2000, y: 0 }, { allowReverse: true, trainCm: 2000 });
-    assert.ok(!back.error, back.error);
-    assert.strictEqual(back.reversed, true, "backs up rather than taking the loop");
-    assert.ok(back.length < 25000, "backing path stays on the line: " + back.length);
+    const around = R.routeFrom(g, from, { x: 2000, y: 0 }, { allowReverse: true, trainCm: 2000 });
+    assert.ok(!around.error, around.error);
+    assert.strictEqual(around.reversed, false, "heads out around the loop rather than backing up");
+    assert.ok(around.segments.some((s) => s.id === "L1" || s.id === "L2" || s.id === "L3"),
+        "forward path uses the loop: " + around.segments.map((s) => s.id).join(","));
+    assert.ok(around.length > 50000, "loop is the long way round: " + around.length);
+    assertLegDrivable(g, around, "loop dest behind");
     const ahead = R.routeFrom(g, from, { x: 35000, y: 0 }, { allowReverse: true, trainCm: 2000 });
     assert.strictEqual(ahead.reversed, false);
     // Flip: heading west from the other end, dest 2000 is ahead
     const flipped = R.routeFrom(g, { x: 18000, y: 0, hx: -1, hy: 0 }, { x: 2000, y: 0 }, { allowReverse: true, trainCm: 2000 });
     assert.ok(!flipped.error, flipped.error);
     assert.strictEqual(flipped.reversed, false, "after Flip the other end heads out");
+    assert.ok(flipped.length < 25000, "flipped heading reaches dest without the loop: " + flipped.length);
+});
+
+test("pathfinding: backing up only when no forward route exists", () => {
+    const g = R.buildGraph(yard());
+    const from = { x: 20000, y: 0, hx: 1, hy: 0 };
+    const back = R.routeFrom(g, from, { x: 5000, y: 0 }, { allowReverse: true, trainCm: 2000 });
+    assert.ok(!back.error, back.error);
+    assert.strictEqual(back.reversed, true, "stub yard has no forward route behind");
+    assertLegDrivable(g, back, "yard backing");
 });
 
 test("toe-to-toe switches and a crossover (leg joined to leg) route without gaps", () => {
@@ -276,6 +306,8 @@ test("pass-through waypoint: steers the route onto the siding and stitches the h
     const prof = R.gradeProfile(g, via, {});
     assert.ok(prof.points.length >= 2);
     assert.ok(Math.abs(prof.length - via.length) < 200, "stitched profile length " + prof.length + " vs " + via.length);
+    assertLegDrivable(g, via, "siding pass-through");
+    assert.strictEqual(via.reversed, false);
 });
 
 test("stop-and-reverse waypoint: two driving legs, consist length sets the new leading end", () => {
@@ -300,6 +332,43 @@ test("stop-and-reverse waypoint: two driving legs, consist length sets the new l
     assert.ok(back, "new leading end");
     assert.ok(Math.abs(back.x - 33000) < 50, "20 m back from the 350 m waypoint: " + back.x);
     assert.strictEqual(back.dir, -R.arriveDir(rev.legs[0]));
+    assertLegDrivable(g, rev, "stop-and-reverse");
+    assert.strictEqual(rev.legs[0].reversed, false, "first leg heads out to the reverse point");
+    assert.strictEqual(rev.legs[1].reversed, false, "after the stop the new leading end heads out");
+});
+
+test("pass-through waypoint behind the train: loop keeps heading out; no mid-leg reverse", () => {
+    const g = R.buildGraph(loopTracks());
+    const from = { x: 20000, y: 0, hx: 1, hy: 0 };
+    const via = R.routeVia(g, from, { x: 35000, y: 0 }, { allowReverse: true, trainCm: 2000, waypoints: [{ x: 2000, y: 0 }] });
+    assert.ok(!via.error, via.error);
+    assert.strictEqual(via.reversed, false, "goes around to the waypoint instead of backing up");
+    assert.strictEqual(via.legs.length, 1);
+    assert.ok(via.segments.some((s) => s.id === "L2"), "loop used: " + via.segments.map((s) => s.id).join(","));
+    assertLegDrivable(g, via, "waypoint behind on a loop");
+});
+
+test("stop-and-reverse on a loop: first leg heads out; reverse is only between legs", () => {
+    const g = R.buildGraph(loopTracks());
+    const from = { x: 20000, y: 0, hx: 1, hy: 0 };
+    const rev = R.routeVia(g, from, { x: 2000, y: 0 }, {
+        allowReverse: true, trainCm: 2000,
+        waypoints: [{ x: 35000, y: 0, reverse: true }],
+    });
+    assert.ok(!rev.error, rev.error);
+    assert.strictEqual(rev.legs.length, 2);
+    assert.strictEqual(rev.reversed, false);
+    assert.strictEqual(rev.legs[0].reversed, false);
+    assertLegDrivable(g, rev, "loop stop-and-reverse");
+});
+
+test("stitched waypoint route never starts by backing when a forward chain exists", () => {
+    const g = R.buildGraph(loopTracks());
+    const from = { x: 20000, y: 0, hx: 1, hy: 0 };
+    const via = R.routeVia(g, from, { x: 2000, y: 0 }, { allowReverse: true, waypoints: [{ x: 35000, y: 0 }] });
+    assert.ok(!via.error, via.error);
+    assert.strictEqual(via.reversed, false);
+    assertLegDrivable(g, via, "via ahead dest behind");
 });
 
 test("routeVia with no waypoints matches routeFrom", () => {
