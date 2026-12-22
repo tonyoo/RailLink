@@ -21,6 +21,7 @@ const AP_MAX_PIECES = 600;
 const AP_MAX_CM = 1e8;
 // XZX-48: sharp curves on a route / around a cruising loco: [[a_cm, b_cm, r_cm], ...]
 const AP_MAX_CURVES = 400;
+const AP_MAX_LEGS = 8;
 
 function finiteCm(v, what) {
     const n = Number(v);
@@ -176,6 +177,34 @@ function autopilotArgs(args, hexId) {
             if (!Number.isFinite(v) || v <= 0 || v > 1e8) throw new Error("bad " + k);
             out[k] = Math.round(v);
         });
+        if (args.legs != null) {
+            if (!Array.isArray(args.legs) || args.legs.length < 1 || args.legs.length >= AP_MAX_LEGS) throw new Error("bad route legs");
+            out.legs = args.legs.map(function (leg, i) {
+                if (!leg || typeof leg !== "object") throw new Error("bad route leg " + (i + 2));
+                const one = { points: routePoints(leg.points) };
+                routeExtras(leg, one, hexId);
+                const st = Number(leg.stop_cm);
+                if (!Number.isFinite(st) || st <= 0 || st > 1e8) throw new Error("bad stop distance");
+                one.stop_cm = Math.round(st);
+                if (leg.tol_cm != null) {
+                    const tolL = Number(leg.tol_cm);
+                    if (!Number.isFinite(tolL) || tolL < 50 || tolL > 3000) throw new Error("bad stop tolerance");
+                    one.tol_cm = Math.round(tolL);
+                }
+                if (leg.curve != null) one.curve = curveRows(leg.curve);
+                return one;
+            });
+        }
+        if (args.leg != null) {
+            const n = Number(args.leg);
+            if (!Number.isInteger(n) || n < 1 || n > AP_MAX_LEGS) throw new Error("bad leg");
+            out.leg = n;
+        }
+        if (args.legs_n != null) {
+            const n = Number(args.legs_n);
+            if (!Number.isInteger(n) || n < 1 || n > AP_MAX_LEGS) throw new Error("bad legs_n");
+            out.legs_n = n;
+        }
     }
     return out;
 }

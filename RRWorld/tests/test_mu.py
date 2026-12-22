@@ -354,6 +354,30 @@ ok, msg = ap_cmd(L, r, {"action": "engage", "id": r.id(1), "mode": "auto_stop", 
                         "stop_cm": 180000, "tol_cm": 300, "hold_pressure": False})
 check("MU auto-stop flips a backwards lead to +0.55", ok and abs(loco(r, 1).rev - 0.55) < 0.02, "rev %.2f" % loco(r, 1).rev)
 check("MU auto-stop helper follows the flipped lead (reversed facing -> -0.55)", abs(loco(r, 2).rev + 0.55) < 0.02, "rev %.2f" % loco(r, 2).rev)
+# stop-and-reverse: after the first leg the lead and helper reversers flip together
+leg1 = [[i * 1000, 0, 0] for i in range(21)]          # 200 m +X
+leg2 = [[20000 - i * 1000, 0, 0] for i in range(13)]  # back 120 m
+L, r = rig({"cars": train({1: False, 2: True}, 6), "train_kg": 400000})
+r.graph()
+ok, msg = ap_cmd(L, r, {"action": "engage", "id": r.id(1), "mode": "auto_stop", "target_ms": 8, "points": leg1,
+                        "stop_cm": 19600, "tol_cm": 400, "hold_pressure": False,
+                        "legs": [{"points": leg2, "stop_cm": 11600, "tol_cm": 400}], "legs_n": 2})
+check("MU multi-leg reverse engages: " + str(msg), ok, str(msg)[:160])
+if ok:
+    flipped = {"lead": None, "help": None}
+    def hook_mu(t):
+        st = r.ap.status()
+        if st.leg == 2 and flipped["lead"] is None:
+            flipped["lead"] = loco(r, 1).rev
+            flipped["help"] = loco(r, 2).rev
+    r.run(500, hook_mu)
+    st = r.ap.status()
+    check("MU multi-leg: reached leg 2", flipped["lead"] is not None, "phase %s leg %s" % (st.phase, st.leg))
+    if flipped["lead"] is not None:
+        check("MU multi-leg: lead reverser flipped for the return", flipped["lead"] < -0.4, "rev %.2f" % flipped["lead"])
+        check("MU multi-leg: reversed helper synced (opposite of lead)", flipped["help"] > 0.4, "rev %.2f" % flipped["help"])
+    check("MU multi-leg: arrived at the final destination", st.phase == "arrived" and not st.active,
+          "phase %s reason %s" % (st.phase, st.reason))
 
 # ================================================================ 5. status for the map, export wiring
 L, r = rig({"cars": train({1: False, 2: True}, 4)})

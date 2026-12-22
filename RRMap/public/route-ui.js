@@ -100,6 +100,7 @@
             document.body.classList.toggle("route-picking", !!m);
             if (m === "train") host.setHint("Route: click a locomotive or car to route from (Esc cancels).");
             if (m === "dest") host.setHint("Route: click a track, switch or industry to route to (Esc cancels).");
+            if (m === "via") host.setHint("Route: click a track to add a waypoint (Esc cancels).");
             render();
             host.redraw();
         }
@@ -176,7 +177,8 @@
         // A new route for this train: replaces the train's own route (same colour), keeps every other train's.
         function startFor(frameId) {
             var old = routeFor(frameId);
-            var rt = { key: ++seq, color: old ? old.color : nextColor(), trainId: frameId, flip: false, dest: null, result: null, lining: null };
+            var rt = { key: ++seq, color: old ? old.color : nextColor(), trainId: frameId, flip: false, dest: null, result: null, lining: null,
+                waypoints: [], sawAutoStop: false, createdAt: Date.now() };
             if (old) routes[routes.indexOf(old)] = rt;
             else routes.push(rt);
             route = rt;
@@ -243,15 +245,29 @@
                         trainCm += Math.hypot(carsOrd[ci].x - carsOrd[ci - 1].x, carsOrd[ci].y - carsOrd[ci - 1].y);
                     }
                 }
-                var res = R.routeFrom(g, { x: ti.front.x, y: ti.front.y, hx: ti.hx, hy: ti.hy }, dest,
-                    { stateOf: sw.stateOf, allowReverse: true, trainCm: trainCm, maxSnap: 3000, maxDestSnap: route.dest.snapCm || 20000 });
+                var vias = (route.waypoints || []).map(function (w) {
+                    return { x: w.x, y: w.y, reverse: !!w.reverse, spot: w.spot && route.graph === g ? w.spot : null,
+                        label: w.label, snapCm: w.snapCm };
+                });
+                var res = R.routeVia(g, { x: ti.front.x, y: ti.front.y, hx: ti.hx, hy: ti.hy }, dest,
+                    { stateOf: sw.stateOf, allowReverse: true, trainCm: trainCm, maxSnap: 3000, maxDestSnap: route.dest.snapCm || 20000,
+                      waypoints: vias });
                 route.result = res;
                 route.graph = g;
                 route.at = { x: ti.front.x, y: ti.front.y };
                 if (!res.error && res.dest) route.dest.spot = res.dest;
+                if (!res.error && res.waypoints) {
+                    res.waypoints.forEach(function (w, i) { if (route.waypoints[i]) route.waypoints[i].spot = w.spot; });
+                }
                 route.profile = res.error ? null : R.gradeProfile(g, res, { trainMax: ti.maxGrade });
                 // XZX-48: sharp curves on the path (same sample distances as the profile); sent with the engage
                 route.curve = res.error || !window.RailCurve ? null : window.RailCurve.profile(g, res);
+                if (!res.error && res.legs) {
+                    res.legs.forEach(function (leg) {
+                        leg.profile = R.gradeProfile(g, leg, { trainMax: ti.maxGrade });
+                        leg.curve = window.RailCurve ? window.RailCurve.profile(g, leg) : null;
+                    });
+                }
             } else if (route.profile) {
                 route.profile.exceed = R.exceedRanges(route.profile.points, ti.maxGrade);
             }
@@ -265,6 +281,7 @@
             lastWorld = w;
             if (!routes.length) return;
             routes.forEach(function (rt) { computeRoute(rt, false); });
+            clearArrivedRoutes(w);
             if (!route || !shown) { host.redraw(); return; }
             // XZX-36: do not rebuild the panel under a field being typed in
             var a = document.activeElement;
@@ -294,8 +311,79 @@
                 label = host.hitLabel ? host.hitLabel(target) : (target.kind === "switch" ? "Switch" : "Industry");
                 snapCm = target.kind === "switch" ? 500 : 20000;
             }
+            if (mode === "via") {
+                addWaypointAt(spot, label, snapCm);
+                return true;
+            }
             setDest(spot, label, snapCm);
             return true;
+        }
+        function addWaypointAt(spot, label, snapCm) {
+            if (!route || !route.dest) return false;
+            var g = graph();
+            if (!g) { host.setHint("Route: waiting for track data."); return false; }
+            var sw = switchIndex();
+            var ds = R.snap(g, spot.x, spot.y, { maxDist: snapCm, stateOf: sw.stateOf });
+            if (!ds) { host.setHint("Route: no track there. Click on or near a track."); return false; }
+            if (!route.waypoints) route.waypoints = [];
+            route.waypoints.push({ x: spot.x, y: spot.y, label: label || "Track", spot: ds, snapCm: snapCm, reverse: false });
+            route.lining = null;
+            compute(true);
+            mode = null;
+            document.body.classList.remove("route-picking");
+            var r = route.result;
+            host.setHint(r && !r.error
+                ? "Waypoint " + route.waypoints.length + " added. Route: " + R.fmtDist(r.length) + "."
+                : "Waypoint added, but " + (r ? r.error : "the route failed") + ".");
+            render();
+            host.redraw();
+            return true;
+        }
+        function removeWaypoint(i) {
+            if (!route || !route.waypoints || !route.waypoints[i]) return;
+            route.waypoints.splice(i, 1);
+            route.lining = null;
+            compute(true);
+            render();
+            host.redraw();
+        }
+        function moveWaypoint(i, dir) {
+            if (!route || !route.waypoints) return;
+            var j = i + dir;
+            if (j < 0 || j >= route.waypoints.length) return;
+            var tmp = route.waypoints[i];
+            route.waypoints[i] = route.waypoints[j];
+            route.waypoints[j] = tmp;
+            route.lining = null;
+            compute(true);
+            render();
+            host.redraw();
+        }
+        function toggleReverse(i) {
+            if (!route || !route.waypoints || !route.waypoints[i]) return;
+            route.waypoints[i].reverse = !route.waypoints[i].reverse;
+            route.lining = null;
+            compute(true);
+            render();
+            host.redraw();
+        }
+        // Auto-stop reached the final destination: drop that train's route from the list and the map.
+        // Intermediate reverse legs, holds, overrides, and a leftover "arrived" from an earlier run do not count.
+        function clearArrivedRoutes(w) {
+            if (!Ap()) return;
+            var gone = [];
+            routes.forEach(function (rt) {
+                if (!rt.dest) return;
+                var e = Ap().entryFor(w, idsArr(rt.trainId));
+                if (e && e.active && e.mode === "auto_stop") rt.sawAutoStop = true;
+                if (Ap().shouldClearRouteOnArrival && Ap().shouldClearRouteOnArrival(e, rt)) gone.push(rt);
+            });
+            gone.forEach(function (rt) {
+                var name = trainLabel(rt);
+                removeRoute(rt);
+                host.setHint("Route cleared: " + name + " arrived at the destination.");
+            });
+            if (gone.length) { hoverIdx = -1; render(); host.redraw(); }
         }
         // Destination at a world spot (snapped to the nearest track within snapCm).
         function setDest(spot, label, snapCm) {
@@ -543,6 +631,37 @@
             }
         }
 
+        function waypointSection() {
+            var list = (route && route.waypoints) || [];
+            var box = el("div", "route-vias");
+            box.appendChild(el("div", "route-sw-title", list.length
+                ? list.length + " waypoint" + (list.length === 1 ? "" : "s")
+                : "No waypoints"));
+            if (!list.length) {
+                box.appendChild(el("p", "route-note small", "Add a waypoint to steer which track or siding the train takes. Toggle stop-and-reverse for a switchback, wye, or backing into a siding."));
+            } else {
+                var ol = el("ol", "route-via-list");
+                list.forEach(function (w, i) {
+                    var li = el("li", w.reverse ? "rev" : "via");
+                    var title = (i + 1) + ". " + (w.label || "Track") + (w.reverse ? " · stop and reverse" : " · pass-through");
+                    li.appendChild(el("span", "via-name", title));
+                    var rowb = el("div", "via-acts");
+                    button(rowb, w.reverse ? "Pass-through" : "Stop and reverse", function () { toggleReverse(i); },
+                        { title: w.reverse ? "Keep going through this waypoint without stopping" : "Stop here, reverse the train, and continue" });
+                    button(rowb, "Up", function () { moveWaypoint(i, -1); }, { disabled: i === 0, title: "Move this waypoint earlier" });
+                    button(rowb, "Down", function () { moveWaypoint(i, 1); }, { disabled: i === list.length - 1, title: "Move this waypoint later" });
+                    button(rowb, "Remove", function () { removeWaypoint(i); }, { title: "Remove this waypoint" });
+                    li.appendChild(rowb);
+                    li.addEventListener("click", function (ev) {
+                        if (ev.target && ev.target.tagName === "BUTTON") return;
+                        host.centerOn(w.x, w.y);
+                    });
+                    ol.appendChild(li);
+                });
+                box.appendChild(ol);
+            }
+            panel.appendChild(box);
+        }
         function render() {
             btn.setAttribute("aria-pressed", mode || routes.length ? "true" : "false");
             btn.textContent = routes.length > 1 ? "Routes (" + routes.length + ")" : "Route";
@@ -566,10 +685,12 @@
                 return;
             }
             row(panel, "To", route.dest.label);
+            waypointSection();
             var r = route.result;
             if (!r || r.error) {
                 panel.appendChild(el("p", "route-note missing", "No route: " + (r ? r.error : "not computed") + "."));
                 var a1 = el("div", "actions");
+                button(a1, "Add waypoint", function () { setMode("via"); });
                 button(a1, "New destination", function () { setMode("dest"); });
                 button(a1, "Flip direction", function () { route.flip = !route.flip; compute(true); render(); host.redraw(); });
                 button(a1, "Clear route", clear);
@@ -642,6 +763,8 @@
             }
             button(acts, "Flip direction", function () { route.flip = !route.flip; route.lining = null; compute(true); render(); host.redraw(); },
                 { title: "Route from the other end of the train" });
+            button(acts, "Add waypoint", function () { setMode("via"); },
+                { title: "Click a track on the map to steer this route through that spot" });
             button(acts, "New destination", function () { setMode("dest"); });
             button(acts, "Clear route", clear);
             panel.appendChild(acts);
@@ -910,6 +1033,45 @@
                 ctx.fillStyle = "#ff4a4a"; ctx.fillText("HOLD", mx + nx * 15, my + ny * 15);
             });
         }
+        function drawWaypoints(ctx, rt) {
+            ((rt && rt.waypoints) || []).forEach(function (w, i) {
+                var p = host.worldToScreen(w.x, w.y);
+                ctx.lineWidth = 2;
+                ctx.strokeStyle = "#0b1410";
+                ctx.fillStyle = w.reverse ? "#ff9f40" : (rt.color || ROUTE_COLOR);
+                if (w.reverse) {
+                    ctx.beginPath();
+                    ctx.moveTo(p.sx, p.sy - 9); ctx.lineTo(p.sx + 9, p.sy); ctx.lineTo(p.sx, p.sy + 9); ctx.lineTo(p.sx - 9, p.sy);
+                    ctx.closePath(); ctx.fill(); ctx.stroke();
+                } else {
+                    ctx.beginPath(); ctx.arc(p.sx, p.sy, 8, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+                }
+                ctx.font = "bold 10px sans-serif"; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+                ctx.fillStyle = "#0b1410";
+                ctx.fillText(String(i + 1) + (w.reverse ? "R" : ""), p.sx, p.sy + 0.5);
+            });
+        }
+        function hitWaypoint(sx, sy) {
+            var best = null, bestD = 14;
+            routes.forEach(function (rt) {
+                ((rt && rt.waypoints) || []).forEach(function (w, i) {
+                    var p = host.worldToScreen(w.x, w.y);
+                    var d = Math.hypot(p.sx - sx, p.sy - sy);
+                    if (d < bestD) { bestD = d; best = { rt: rt, i: i, w: w }; }
+                });
+            });
+            return best;
+        }
+        function clickMark(sx, sy) {
+            var hit = hitWaypoint(sx, sy);
+            if (!hit) return false;
+            if (hit.rt !== route) focus(hit.rt);
+            host.setHint("Waypoint " + (hit.i + 1) + (hit.w.reverse ? " (stop and reverse)" : " (pass-through)") +
+                ". Use the route panel to reorder, toggle reverse, or remove it.");
+            host.centerOn(hit.w.x, hit.w.y);
+            render();
+            return true;
+        }
         function drawMarks() {
             if (!routes.length) return;
             var ctx = host.ctx;
@@ -922,6 +1084,7 @@
                 ctx.lineWidth = 2; ctx.strokeStyle = "#0b1410"; ctx.fillStyle = rt.color;
                 ctx.beginPath(); ctx.arc(a2.sx, a2.sy, 4.5, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
                 drawFlag(ctx, z2, rt.color, 0.85);
+                drawWaypoints(ctx, rt);
             });
             if (!route) { ctx.restore(); return; }
             var r = route.result;
@@ -934,6 +1097,7 @@
                 ctx.beginPath(); ctx.arc(a.sx, a.sy, 6, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
                 // destination flag
                 drawFlag(ctx, z, route.color || ROUTE_COLOR, 1);
+                drawWaypoints(ctx, route);
                 // XZX-39: switches another active route needs the other way: amber ring with "!"
                 overlapsOf(route).forEach(function (o) {
                     o.conflicts.forEach(function (c) {
@@ -966,6 +1130,7 @@
                 var d = host.worldToScreen(route.dest.x, route.dest.y);
                 ctx.strokeStyle = EXCEED_COLOR; ctx.lineWidth = 2;
                 ctx.beginPath(); ctx.arc(d.sx, d.sy, 8, 0, Math.PI * 2); ctx.stroke();
+                drawWaypoints(ctx, route);
             }
             drawHolds(ctx);   // XZX-45
             ctx.restore();
@@ -995,6 +1160,9 @@
             clear: clear,
             // Programmatic use (and tests): route a train to a world spot.
             routeTo: function (frameId, x, y, label, snapCm) { startFor(frameId); return setDest({ x: x, y: y }, label || "Track", snapCm || 20000); },
+            addWaypoint: function (x, y, label, snapCm) { return addWaypointAt({ x: x, y: y }, label || "Track", snapCm || 20000); },
+            clickMark: clickMark,
+            hitWaypoint: hitWaypoint,
             state: function () { return { mode: mode, route: route, routes: routes.slice(), lining: route ? route.lining : null, shown: shown }; },
             // XZX-39
             routes: function () { return routes.slice(); },

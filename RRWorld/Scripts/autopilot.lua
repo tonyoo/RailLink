@@ -339,6 +339,9 @@ return function(config, util, ipc, export, mu, dispatch, curve)
             brake_release_pct = s.active and s.rel_pct or nil,
             brake_release_left_s = s.active and s.rel_left or nil,
             brake_release_cars = s.active and s.rel_cars or nil,
+            -- multi-leg stop-and-reverse
+            leg = s.legs_n and s.legs_n > 1 and s.leg or nil,
+            legs_n = s.legs_n and s.legs_n > 1 and s.legs_n or nil,
         }
     end
     -- XZX-37: { {id, facing}, ... } of the helpers driven with the lead
@@ -426,7 +429,8 @@ return function(config, util, ipc, export, mu, dispatch, curve)
         "has_route", "line_ahead", "holding_for", "hold_reason", "hold_cm",
         "autofire_state", "autofire_water", "firebox_pct", "tender_fuel",   -- XZX-47 (were missing from world.json)
         "curve_slowdown", "curve_state", "curve_limit_ms", "curve_cap_ms", "curve_src", "curve_ahead_sig",   -- XZX-48
-        "brake_release_pct", "brake_release_left_s", "brake_release_cars" }   -- XZX-63
+        "brake_release_pct", "brake_release_left_s", "brake_release_cars",   -- XZX-63
+        "leg", "legs_n" }
     local function omap_of(st)
         local kv = {}
         for _, k in ipairs(STATUS_KEYS) do
@@ -899,6 +903,13 @@ return function(config, util, ipc, export, mu, dispatch, curve)
         else
             s.cut_state = "no boiler"
         end
+        -- later stop-and-reverse legs (map sends legs 2..n; this engage is leg 1)
+        if type(args.legs) == "table" and #args.legs > 0 then
+            if #args.legs > 7 then return false, "too many route legs" end
+            s.follow = args.legs
+            s.leg = 1
+            s.legs_n = tonumber(args.legs_n) or (1 + #args.legs)
+        end
         -- XZX-39: this train's old session (same lead, a helper of it, or the same consist) is replaced; the other
         -- trains' sessions are not touched. The old one closes its regulator only on locos the new one does not drive.
         local olds, seen = {}, {}
@@ -1179,6 +1190,74 @@ return function(config, util, ipc, export, mu, dispatch, curve)
         if cap and cap < s.target_ms - 0.05 then s.curve_cap, s.curve_state, s.curve_limit = cap, st, sv end
     end
 
+    -- After a full stop at a stop-and-reverse waypoint: load the next leg, flip the reverser (and MU
+    -- helpers, remembering rev_w), swap dispatch claims, and keep driving.
+    local function begin_next_leg(s)
+        local nxt = s.follow and s.follow[s.leg]
+        if type(nxt) ~= "table" then return false, "missing the next route leg" end
+        s.phase = "reversing"
+        local r, why = make_route(nxt.points)
+        if not r then return false, why end
+        local x, y = util.actor_pos(s.car)
+        if x == nil then return false, "loco position not readable" end
+        local along, lat, seg = project(r, x, y, 1, r.n - 1)
+        if lat > cfg("autopilot_off_route_cm", 1500) then
+            return false, string.format("the loco is %.0f m from the next leg; trace the route again", lat / 100)
+        end
+        r.stop_at = clamp(tonumber(nxt.stop_cm) or r.total, 0, r.total)
+        if dispatch then pcall(dispatch.release, key(s.id)) end
+        s.route, s.seg, s.along = r, seg, along
+        s.tol = clamp(tonumber(nxt.tol_cm) or s.tol or cfg("autopilot_stop_tolerance_cm", 300), 50, 3000)
+        s.remaining = r.stop_at - along
+        s.best_remaining = s.remaining
+        s.stopping, s.stop_kind, s.retries, s.held = false, nil, 0, false
+        s.off_n, s.away_n = 0, 0
+        s.hold_head, s.hold_why, s.hold_for = nil, nil, nil
+        if dispatch then
+            local d, why2 = dispatch.parse(nxt)
+            if why2 then return false, "route: " .. why2 end
+            if d and d.loop_err then return false, "route: " .. d.loop_err end
+            if d then
+                if nxt.head_cm == nil then d.head_off = math.max(0, r.total - r.stop_at) end
+                s.disp = d
+            else
+                s.disp = nil
+            end
+        end
+        if curve and nxt.curve ~= nil then
+            local segs, why3 = curve.parse(nxt.curve)
+            if not segs then return false, "route: " .. why3 end
+            local head = tonumber(nxt.head_cm) or 0
+            local train = tonumber(nxt.train_cm) or head
+            local half = cfg("autopilot_car_half_m", 7) * 100
+            s.curve = { segs = segs, lo = head - train - half, hi = head + half }
+        else
+            s.curve = nil
+        end
+        local want, whyd = route_rev_dir(s.car, r, along, seg)
+        if not want then return false, whyd end
+        local mag = math.abs(s.rev_w or s.rev0 or 1)
+        if mag < cfg("autopilot_min_reverser", 0.1) then
+            mag = (s.hold and s.boiler) and cfg("autopilot_cutoff_cruise", 0.8) or 1.0
+        end
+        local okw, whyw = write_lead_rev(s, want * mag)
+        if not okw then return false, whyw end
+        s.dir = want
+        s.cut_set = mag
+        s.cut = mag
+        for _, h in ipairs(s.helpers or {}) do
+            local hw = want * mag * (h.rel or 1)
+            local okh, goth = set_control(h, "rev", hw)
+            local nh = read_rev(h)
+            if nh ~= nil then h.rev_w = nh elseif okh then h.rev_w = goth or hw end
+            if not okh then return false, "could not set the reverser on helper loco " .. tostring(h.label) end
+        end
+        s.leg = s.leg + 1
+        s.phase = "accelerating"
+        util.log(string.format("autopilot: reversed at waypoint, driving leg %d of %d loco %s", s.leg, s.legs_n, tostring(s.id)))
+        return true
+    end
+
     local function step(s, dt)
         if not util.alive(s.car) then stop(s, "loco no longer exists", "none", "disengaged", false); return end
         local v_raw = util.read_number(s.car, "VelocityMetersPerSecond")
@@ -1384,6 +1463,11 @@ return function(config, util, ipc, export, mu, dispatch, curve)
                         local why = "at the destination"
                         if over > s.tol then why = string.format("stopped %.0f m past the destination", over / 100) end
                         if -over > s.tol then why = string.format("stopped %.0f m short of the destination", -over / 100) end
+                        if s.follow and s.leg and s.legs_n and s.leg < s.legs_n then
+                            local okn, whyn = begin_next_leg(s)
+                            if not okn then stop(s, whyn or "could not reverse for the next leg", "safe", "disengaged", false) end
+                            return
+                        end
                         stop(s, why, "arrived", "arrived", true)
                     end
                     return

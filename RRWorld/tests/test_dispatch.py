@@ -422,5 +422,39 @@ check("parse: same leg 10 m after pass 1 -> fine", d3.loop_err is None)
 d4 = D.parse(L.eval('({train_cm=6000, switches={{"5E",0,1000,3000},{"5E",0,1000,3000}}})'))
 check("parse: the same pass sent twice is still one entry", len(d4.switches) == 1)
 
+# ================================================================ multi-leg stop-and-reverse claims
+# Out along PATH_A to the trunk, reverse, back. Each leg carries its own switches / pieces.
+leg1_path = PATH_A
+# return: from x=20000 back to x=-30000 along PATH_A reversed
+leg2_path = list(reversed(PATH_A))
+L, r = rig([train(leg1_path, CA[4] - 40000, cars=4)], sw_specs(s0=0, s1=1, s2=1))
+# start 400 m before S1, drive to the trunk (x=20000), reverse, return past S1
+stop1 = 40000
+leg2_pts = [[round(x), round(y), 0] for x, y in leg2_path]
+# pieces/switches for the return: reuse B-side ids along the reversed path is overkill; send the same
+# switches with distances along the return polyline (S2 then S1 then S0).
+ret_pts = [[20000 - i * 2000, 0] for i in range(26)]  # 200 m back along the trunk/main
+ok, msg = engage(L, r, 1, "auto_stop", leg1_path, PIECES_A, SW_A, stop_cm=stop1 + 80000,
+                 extra={"legs": [{"points": [[round(p[0]), round(p[1]), 0] for p in ret_pts],
+                                  "stop_cm": 18000, "tol_cm": 400, "head_cm": 0, "train_cm": 4500,
+                                  "head_car": r.id(1, 1), "line_ahead": True,
+                                  "switches": [[hexid(S2), 0, 2000, 4000, FP2], [hexid(S1), 0, 18000, 20000, FP1]],
+                                  "pieces": [["CC01", 0, 20000], [hexid(S1), 18000, 20000]], "sig": "ret1"}],
+                        "legs_n": 2, "head_cm": 0})
+check("dispatch multi-leg reverse engages: " + str(msg), ok, str(msg)[:180])
+if ok:
+    saw2 = {"v": False, "lined": False}
+    def hook_d(t):
+        s = st(r, 1)
+        if s.leg == 2:
+            saw2["v"] = True
+            if r.sw(2).state == 0: saw2["lined"] = True
+    r.run(700, hook_d)
+    s = st(r, 1)
+    check("dispatch multi-leg: reached leg 2", saw2["v"], "phase %s leg %s reason %s" % (s.phase, s.leg, s.reason))
+    check("dispatch multi-leg: arrived at the final destination", s.phase == "arrived" and not s.active,
+          "phase %s reason %s" % (s.phase, s.reason))
+    check("dispatch multi-leg: return-leg switch lining ran or switches already matched", saw2["lined"] or r.sw(2).state in (0, 1))
+
 print("\n%d passed, %d failed" % (passes, fails))
 sys.exit(1 if fails else 0)

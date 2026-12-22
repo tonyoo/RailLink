@@ -395,7 +395,8 @@
         // Same piece, destination ahead
         if (start.spline === dest.spline && start.geom === dest.geom) {
             var ahead = start.dir >= 0 ? dest.t >= start.t : dest.t <= start.t;
-            if (ahead) best = { cost: arcBetween(graph.geoms[start.geom], start.t, dest.t), direct: true };
+            var arr0 = start.dir >= 0 ? 1 : -1;
+            if (ahead && (dest.dir == null || dest.dir === arr0)) best = { cost: arcBetween(graph.geoms[start.geom], start.t, dest.t), direct: true };
         }
         spotExits(graph, start, start.dir).forEach(function (ex) {
             var p = sS.ports[ex.port];
@@ -417,6 +418,10 @@
             var n = graph.splines[pr.link.spline], q = pr.link.key;
             if (n.index === dest.spline) {
                 var en = spotEntry(graph, dest, q);
+                if (en && dest.dir != null) {
+                    var ad = en.tb >= en.ta ? 1 : -1;
+                    if (ad !== dest.dir) en = null;
+                }
                 if (en && (!best || d + en.cost < best.cost)) { best = { cost: d + en.cost }; finalPort = pi; finalEntry = en; }
             }
             for (var k = 0; k < n.trav.length; k++) {
@@ -512,6 +517,235 @@
         if (!found) return { error: "no drivable route from the train to there", start: s0, dest: d0 };
         found.start = s0; found.dest = d0; found.ms = Date.now() - t0;
         return found;
+    }
+
+    // Arrival direction of a path: +1 along +t of the last segment, -1 along -t.
+    function arriveDir(path) {
+        var segs = path && path.segments;
+        if (!segs || !segs.length) return 1;
+        var last = segs[segs.length - 1];
+        return last.tb >= last.ta ? 1 : -1;
+    }
+    function startDirOf(path) {
+        var segs = path && path.segments;
+        if (!segs || !segs.length) return 1;
+        var first = segs[0];
+        return first.tb >= first.ta ? 1 : -1;
+    }
+    function headingOf(graph, spot, dir) {
+        var tg = tangentAt(graph, spot);
+        var d = dir >= 0 ? 1 : -1;
+        return { x: tg.x * d, y: tg.y * d };
+    }
+    function copySpot(spot, dir) {
+        var o = { geom: spot.geom, spline: spot.spline, key: spot.key, t: spot.t,
+            x: spot.x, y: spot.y, z: spot.z, id: spot.id, kind: spot.kind };
+        if (dir != null) o.dir = dir;
+        else if (spot.dir != null) o.dir = spot.dir;
+        return o;
+    }
+
+    // Concatenate hop paths into one path (segment / switch indices remapped).
+    function concatPaths(paths) {
+        var segments = [], switches = [], length = 0, visited = 0;
+        (paths || []).forEach(function (p) {
+            if (!p || !p.segments) return;
+            var off = segments.length;
+            p.segments.forEach(function (s) { segments.push(s); });
+            (p.switches || []).forEach(function (sw) {
+                switches.push({ id: sw.id, required: sw.required, segment: sw.segment + off,
+                    x: sw.x, y: sw.y, z: sw.z, facing: sw.facing, cls: sw.cls, fp: sw.fp });
+            });
+            length += p.length || 0;
+            visited += p.visited || 0;
+        });
+        return { length: length, segments: segments, switches: switches, visited: visited };
+    }
+
+    // Spot `backCm` before the end of a path, heading the opposite way (the new leading end after a reverse).
+    function walkBackFromEnd(graph, path, backCm) {
+        var segs = (path && path.segments) || [];
+        if (!segs.length) return null;
+        var left = Math.max(0, backCm || 0);
+        for (var i = segs.length - 1; i >= 0; i--) {
+            var s = segs[i];
+            var geo = graph.geoms[s.geom];
+            var dir = s.tb >= s.ta ? 1 : -1;
+            if (s.length + 1e-6 >= left) {
+                var arcTb = arcTo(geo, s.tb);
+                var arc = dir > 0 ? arcTb - left : arcTb + left;
+                var t = tAtArc(geo, Math.max(0, Math.min(geo.len, arc)));
+                var p = curveAt(geo.g, t);
+                var sp = graph.splines[s.spline];
+                return { geom: s.geom, spline: s.spline, key: geo.key, t: t, dir: -dir,
+                    x: p.x, y: p.y, z: p.z, id: sp.id, kind: sp.kind };
+            }
+            left -= s.length;
+        }
+        var first = segs[0], geo0 = graph.geoms[first.geom], sp0 = graph.splines[first.spline];
+        var p0 = curveAt(geo0.g, first.ta);
+        var d0 = first.tb >= first.ta ? 1 : -1;
+        return { geom: first.geom, spline: first.spline, key: geo0.key, t: first.ta, dir: -d0,
+            x: p0.x, y: p0.y, z: p0.z, id: sp0.id, kind: sp0.kind };
+    }
+
+    // Shortest path from a spot heading `dir` to dest, optionally forcing dest.dir.
+    function pathFrom(graph, spot, dir, dest, destDir) {
+        var d = copySpot(dest, destDir);
+        return findPath(graph, { geom: spot.geom, spline: spot.spline, key: spot.key, t: spot.t, dir: dir >= 0 ? 1 : -1 }, d);
+    }
+
+    // Route start -> hops[0] -> ... -> hops[n-1], carrying arrival direction across pass-through hops.
+    // hops: [{ spot, destDir? }]. If a hop can be entered either way, both orientations are tried and the
+    // one that lets the rest of the chain succeed (then the shorter total) wins.
+    function chainHops(graph, startSpot, startDir, hops) {
+        if (!hops.length) return { length: 0, segments: [], switches: [], arrive: startDir };
+        function rec(i, spot, dir, accPaths, accLen) {
+            var hop = hops[i];
+            var last = i === hops.length - 1;
+            var tryDirs = hop.destDir != null ? [hop.destDir] : [null, 1, -1];
+            var best = null;
+            for (var k = 0; k < tryDirs.length; k++) {
+                var path = pathFrom(graph, spot, dir, hop.spot, tryDirs[k]);
+                if (!path) continue;
+                var ad = arriveDir(path);
+                if (last) {
+                    var tot = accLen + path.length;
+                    if (!best || tot < best.length) best = { paths: accPaths.concat([path]), length: tot, arrive: ad, last: path };
+                    continue;
+                }
+                var rest = rec(i + 1, hop.spot, ad, accPaths.concat([path]), accLen + path.length);
+                if (rest && (!best || rest.length < best.length)) best = rest;
+            }
+            return best;
+        }
+        var dirs = startDir != null ? [startDir] : [1, -1];
+        var found = null;
+        for (var d = 0; d < dirs.length; d++) {
+            var r = rec(0, startSpot, dirs[d], [], 0);
+            if (r && (!found || r.length < found.length)) found = r;
+        }
+        if (!found) return null;
+        var joined = concatPaths(found.paths);
+        joined.arrive = found.arrive;
+        joined.paths = found.paths;
+        return joined;
+    }
+
+    // Route via waypoints. opts.waypoints: [{ x, y, reverse, spot?, label?, snapCm? }, ...]
+    // Pass-through waypoints steer the path and keep the arrival direction. A stop-and-reverse waypoint
+    // ends a driving leg; the next leg starts from the other end of the consist (opts.trainCm back along
+    // the arrival path) heading the opposite way.
+    // Returns the same shape as routeFrom, plus legs[] (one per driving leg) and waypoints[].
+    function routeVia(graph, from, dest, opts) {
+        opts = opts || {};
+        var wps = opts.waypoints || [];
+        if (!wps.length) {
+            var plain = routeFrom(graph, from, dest, opts);
+            if (!plain.error) {
+                plain.legs = [{ segments: plain.segments, switches: plain.switches, length: plain.length,
+                    reversed: !!plain.reversed, start: plain.start, dest: plain.dest, reverseAfter: false }];
+                plain.waypoints = [];
+            }
+            return plain;
+        }
+        var t0 = Date.now();
+        var snapOpts = { maxDist: opts.maxSnap == null ? 3000 : opts.maxSnap, stateOf: opts.stateOf };
+        var s0 = snap(graph, from.x, from.y, snapOpts);
+        if (!s0) return { error: "no track near the train" };
+        var d0 = dest.geom != null ? dest : snap(graph, dest.x, dest.y, { maxDist: opts.maxDestSnap == null ? 20000 : opts.maxDestSnap, stateOf: opts.stateOf });
+        if (!d0) return { error: "no track near the destination" };
+        var snapped = [];
+        for (var wi = 0; wi < wps.length; wi++) {
+            var w = wps[wi] || {};
+            var ws = w.spot && w.spot.geom != null ? w.spot : snap(graph, w.x, w.y, { maxDist: w.snapCm || opts.maxDestSnap || 20000, stateOf: opts.stateOf });
+            if (!ws) return { error: "no track near waypoint " + (wi + 1) };
+            snapped.push({ x: w.x, y: w.y, label: w.label || ("Waypoint " + (wi + 1)), reverse: !!w.reverse, spot: ws, snapCm: w.snapCm });
+        }
+        var trainCm = opts.trainCm > 0 ? opts.trainCm : 0;
+
+        // Driving legs: split after each stop-and-reverse waypoint. Pass-through waypoints stay inside a leg.
+        var groups = [];
+        var cur = [];
+        snapped.forEach(function (wp, idx) {
+            cur.push({ wp: wp, idx: idx });
+            if (wp.reverse) { groups.push(cur); cur = []; }
+        });
+        groups.push(cur.concat([{ dest: true }]));
+
+        var legs = [];
+        var fromSpot = s0;
+        var fromHead = { x: from.x, y: from.y, hx: from.hx, hy: from.hy };
+        var firstReversed = false;
+
+        for (var gi = 0; gi < groups.length; gi++) {
+            var group = groups[gi];
+            var hops = [];
+            group.forEach(function (g) {
+                if (g.dest) hops.push({ spot: d0 });
+                else hops.push({ spot: g.wp.spot });
+            });
+            var joined = null;
+            if (gi === 0) {
+                // First hop uses routeFrom (heading out vs backing); later hops in this leg carry direction.
+                var firstTarget = hops[0].spot;
+                var first = routeFrom(graph, fromHead, firstTarget, opts);
+                if (first.error) return { error: hops.length === 1 && group[0].dest ? first.error : ("no drivable route to waypoint 1"), start: s0, dest: d0 };
+                firstReversed = !!first.reversed;
+                if (hops.length === 1) {
+                    joined = { length: first.length, segments: first.segments, switches: first.switches, visited: first.visited,
+                        arrive: arriveDir(first), reversed: firstReversed };
+                } else {
+                    var ad0 = arriveDir(first);
+                    var restHops = hops.slice(1);
+                    var rest = chainHops(graph, hops[0].spot, ad0, restHops);
+                    if (!rest) {
+                        // Try the other arrival orientation at the first waypoint.
+                        var altDir = -ad0;
+                        var altFirst = pathFrom(graph, s0, first.reversed ? -startDirOf(first) : startDirOf(first), firstTarget, altDir);
+                        if (!altFirst) {
+                            var otherStart = startDirOf(first) * -1;
+                            altFirst = pathFrom(graph, s0, otherStart, firstTarget, altDir);
+                        }
+                        if (altFirst) {
+                            rest = chainHops(graph, hops[0].spot, arriveDir(altFirst), restHops);
+                            if (rest) first = altFirst;
+                        }
+                    }
+                    if (!rest) return { error: "no drivable route through the waypoints", start: s0, dest: d0 };
+                    joined = concatPaths([first].concat(rest.paths || []));
+                    joined.arrive = rest.arrive;
+                    joined.reversed = firstReversed;
+                }
+            } else {
+                var chained = chainHops(graph, fromSpot, fromSpot.dir, hops);
+                if (!chained) return { error: "no drivable route after reversing at waypoint", start: s0, dest: d0 };
+                joined = chained;
+                joined.reversed = false;
+            }
+            var lastWp = null;
+            for (var gj = group.length - 1; gj >= 0; gj--) if (!group[gj].dest) { lastWp = group[gj]; break; }
+            var reverseAfter = !!(lastWp && lastWp.wp.reverse);
+            legs.push({
+                segments: joined.segments, switches: joined.switches, length: joined.length,
+                reversed: !!joined.reversed, start: gi === 0 ? s0 : fromSpot,
+                dest: reverseAfter ? lastWp.wp.spot : d0,
+                reverseAfter: reverseAfter, arrive: joined.arrive, waypointIndex: lastWp ? lastWp.idx : null
+            });
+            if (reverseAfter) {
+                fromSpot = walkBackFromEnd(graph, joined, trainCm);
+                if (!fromSpot) return { error: "could not place the train after reversing", start: s0, dest: d0 };
+            }
+        }
+
+        var all = concatPaths(legs);
+        all.start = s0;
+        all.dest = d0;
+        all.reversed = firstReversed;
+        all.legs = legs;
+        all.waypoints = snapped;
+        all.ms = Date.now() - t0;
+        return all;
     }
 
     // ---- XZX-46: walk the track from a spot, following the switches as they are set now ----------
@@ -733,6 +967,7 @@
     return {
         CM_PER_FT: CM_PER_FT, GRADE_GENTLE: GRADE_GENTLE, GRADE_MODERATE: GRADE_MODERATE,
         buildGraph: buildGraph, snap: snap, tangentAt: tangentAt, findPath: findPath, routeFrom: routeFrom,
+        routeVia: routeVia, arriveDir: arriveDir, concatPaths: concatPaths, walkBackFromEnd: walkBackFromEnd,
         switchPlan: switchPlan, gradeProfile: gradeProfile, exceedRanges: exceedRanges, gradeBand: gradeBand,
         curveAt: curveAt, fmtDist: fmtDist, fmtFt: fmtFt, legState: legState,
         trackIds: trackIds, sharedTracks: sharedTracks, conflictingSwitches: conflictingSwitches, routeOverlap: routeOverlap,
