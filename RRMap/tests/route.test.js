@@ -99,6 +99,30 @@ test("pathfinding: destination behind the train only with allowReverse, flagged 
     assert.ok(Math.abs(ahead.length - 5000) < 2);
 });
 
+test("pathfinding: destination behind prefers backing over a long way round; Flip still routes from the other end", () => {
+    // Line W-M-E plus a long loop E -> north -> west -> south back to W.
+    const tracks = [
+        piece("W", "Track", { x: 0, y: 0 }, { x: 10000, y: 0 }, { end1: "M", start1: "L3" }),
+        piece("M", "Track", { x: 10000, y: 0 }, { x: 30000, y: 0 }, { start1: "W", end1: "E" }),
+        piece("E", "Track", { x: 30000, y: 0 }, { x: 40000, y: 0 }, { start1: "M", end1: "L1" }),
+        piece("L1", "Track", { x: 40000, y: 0 }, { x: 40000, y: 20000 }, { start1: "E", end1: "L2" }),
+        piece("L2", "Track", { x: 40000, y: 20000 }, { x: 0, y: 20000 }, { start1: "L1", end1: "L3" }),
+        piece("L3", "Track", { x: 0, y: 20000 }, { x: 0, y: 0 }, { start1: "L2", end1: "W" }),
+    ];
+    const g = R.buildGraph(tracks);
+    const from = { x: 20000, y: 0, hx: 1, hy: 0 };   // on M heading east
+    const back = R.routeFrom(g, from, { x: 2000, y: 0 }, { allowReverse: true, trainCm: 2000 });
+    assert.ok(!back.error, back.error);
+    assert.strictEqual(back.reversed, true, "backs up rather than taking the loop");
+    assert.ok(back.length < 25000, "backing path stays on the line: " + back.length);
+    const ahead = R.routeFrom(g, from, { x: 35000, y: 0 }, { allowReverse: true, trainCm: 2000 });
+    assert.strictEqual(ahead.reversed, false);
+    // Flip: heading west from the other end, dest 2000 is ahead
+    const flipped = R.routeFrom(g, { x: 18000, y: 0, hx: -1, hy: 0 }, { x: 2000, y: 0 }, { allowReverse: true, trainCm: 2000 });
+    assert.ok(!flipped.error, flipped.error);
+    assert.strictEqual(flipped.reversed, false, "after Flip the other end heads out");
+});
+
 test("toe-to-toe switches and a crossover (leg joined to leg) route without gaps", () => {
     // S1 faces east at x=0, S2 faces west at the same toe (like the real Lake Valley pairs).
     const o = { x: 0, y: 0 };

@@ -127,10 +127,33 @@ test("payload: passes the bridge validation and fits an inbox line (temp folder)
     }
 });
 
-test("payload: refusals (reversed route, no loco, loco not in train, no target)", () => {
-    const prof = curvedProfile(500);
+test("payload: backing route is built from the backing end; other refusals stay", () => {
     const cars = train();
-    assert.match(AP.buildAutoStop({ route: routeState(prof, { result: { length: 1, reversed: true } }), cars: cars, loco: cars[2], targetMs: 5 }).error, /backing up/);
+    // profile from the front (A1 at 99000) west through the train to past the tender, dest at 85000
+    const back = [];
+    for (let x = 99000, d = 0; x >= 85000; x -= 500, d += 500) back.push({ d: d, x: x, y: 50000, z: 2000 });
+    const built = AP.buildAutoStop({
+        route: routeState(back, { result: { length: back[back.length - 1].d, reversed: true, segments: [], switches: [] } }),
+        cars: cars, loco: cars[2], targetMs: 5,
+    });
+    assert.ok(!built.error, built.error);
+    assert.deepStrictEqual(built.args.points[0], [96500, 50000, 2000], "starts at the loco");
+    assert.ok(built.args.points.some((p) => p[0] === 95600), "chain runs to the backing end (tender)");
+    const last = built.args.points[built.args.points.length - 1];
+    assert.deepStrictEqual(last.slice(0, 2), [85000, 50000], "ends at the destination");
+    // loco 96500 -> tender 95600 = 900 cm; dest is 95600-85000 = 10600 cm past the tender, plus the snap
+    assert.ok(built.stopCm > 10000 && built.stopCm < 12000, "stop_cm for the backing end: " + built.stopCm);
+    // single loco: backing is just the loco reversing
+    const locoOnly = [{ id: "L1", loco: true, x: 0, y: 0, z: 0, mass_kg: 50000 }];
+    const solo = [];
+    for (let x = 0, d = 0; x >= -8000; x -= 500, d += 500) solo.push({ d: d, x: x, y: 0, z: 0 });
+    const one = AP.buildAutoStop({
+        route: routeState(solo, { result: { length: solo[solo.length - 1].d, reversed: true, segments: [], switches: [] } }),
+        cars: locoOnly, loco: locoOnly[0], targetMs: 5,
+    });
+    assert.ok(!one.error, one.error);
+    assert.ok(Math.abs(one.stopCm - 8000) < 50, "single loco stop_cm " + one.stopCm);
+    const prof = curvedProfile(500);
     assert.match(AP.buildAutoStop({ route: routeState(prof), cars: cars, loco: null, targetMs: 5 }).error, /no locomotive/);
     assert.match(AP.buildAutoStop({ route: routeState(prof), cars: cars, loco: { id: "ZZ", loco: true }, targetMs: 5 }).error, /not in the routed train/);
     assert.match(AP.buildAutoStop({ route: routeState(prof), cars: cars, loco: cars[2], targetMs: 0 }).error, /target speed/);

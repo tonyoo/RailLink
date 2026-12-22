@@ -71,8 +71,14 @@ return function(scripts_dir, sc)
         for i = 1, n do
             addr = addr + 16
             local loco = (i == 1) and (tspec.no_loco ~= true)
+            local yaw0 = tspec.yaw
+            if yaw0 == nil then
+                local x1, y1 = at(T.P, T.s)
+                local x2, y2 = at(T.P, math.min(T.P.total, T.s + 200))
+                yaw0 = math.deg(math.atan(y2 - y1, x2 - x1))
+            end
             local st = { i = i, loco = loco, dead = false, reg = 0, brake = tspec.brake0 or 0, rev = loco and (tspec.rev or 0.6) or 0,
-                slip = false, writes = 0, pitch = 0, roll = 0, addr = addr, pos = -(i - 1) * T.gap, train = T, revw = 0 }
+                slip = false, writes = 0, pitch = 0, roll = 0, yaw = yaw0, addr = addr, pos = -(i - 1) * T.gap, train = T, revw = 0 }
             local car = {}
             local props = { bIsLoco = loco, maxspeedms = 18 }
             if loco then
@@ -96,7 +102,7 @@ return function(scripts_dir, sc)
                 IsValid = function() return not st.dead end,
                 GetAddress = function() return st.addr end,
                 GetFullName = function() return "BP_Car_C /Game/Maps/M.M:PersistentLevel.BP_Car_C_" .. st.addr end,
-                K2_GetActorRotation = function() return { Pitch = st.pitch, Roll = st.roll, Yaw = 0 } end,
+                K2_GetActorRotation = function() return { Pitch = st.pitch, Roll = st.roll, Yaw = st.yaw or 0 } end,
                 K2_GetActorLocation = function() local x, y = at(T.P, T.s + st.pos); return { X = x, Y = y, Z = 0 } end,
                 ControlsSetRegulatorValue = function(self, v) end,
                 SetRegulatorValue = function(self, v) w("reg", v, 0) end,

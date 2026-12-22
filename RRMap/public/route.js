@@ -474,7 +474,10 @@
         return out;
     }
 
-    // Route from a train: tries the given heading first, then (if opts.allowReverse) the opposite one.
+    // Route from a train: heading out first, then (if opts.allowReverse) backing up.
+    // When both exist, the shorter travel wins so a destination behind the train is not sent round a long
+    // loop or wye. Reverse travel is the reverse path minus opts.trainCm (the path from the front runs
+    // back through the train). Ties keep heading out. Flip direction still routes from the other end.
     // from: { x, y, hx, hy } position plus heading vector (world xy); dest: { x, y } or a snapped spot.
     function routeFrom(graph, from, dest, opts) {
         opts = opts || {};
@@ -486,17 +489,25 @@
         if (!d0) return { error: "no track near the destination" };
         var tg = tangentAt(graph, s0);
         var dot = tg.x * (from.hx || 0) + tg.y * (from.hy || 0);
-        var tries = [];
-        if (from.hx || from.hy) tries.push({ dir: dot >= 0 ? 1 : -1, reversed: false });
-        else { tries.push({ dir: 1, reversed: false, either: true }); tries.push({ dir: -1, reversed: false, either: true }); }
-        if (opts.allowReverse && !tries[0].either) tries.push({ dir: -tries[0].dir, reversed: true });
         var found = null;
-        for (var i = 0; i < tries.length; i++) {
-            var st = { geom: s0.geom, spline: s0.spline, key: s0.key, t: s0.t, dir: tries[i].dir };
-            var p = findPath(graph, st, d0);
-            if (!p) continue;
-            if (tries[i].either) { if (!found || p.length < found.length) { found = p; found.reversed = false; } continue; }
-            found = p; found.reversed = tries[i].reversed; break;
+        if (!(from.hx || from.hy)) {
+            var either = [1, -1];
+            for (var e = 0; e < either.length; e++) {
+                var pe = findPath(graph, { geom: s0.geom, spline: s0.spline, key: s0.key, t: s0.t, dir: either[e] }, d0);
+                if (pe && (!found || pe.length < found.length)) { found = pe; found.reversed = false; }
+            }
+        } else {
+            var fwdDir = dot >= 0 ? 1 : -1;
+            var fwd = findPath(graph, { geom: s0.geom, spline: s0.spline, key: s0.key, t: s0.t, dir: fwdDir }, d0);
+            var rev = null;
+            if (opts.allowReverse) rev = findPath(graph, { geom: s0.geom, spline: s0.spline, key: s0.key, t: s0.t, dir: -fwdDir }, d0);
+            if (fwd && rev) {
+                var trainCm = opts.trainCm > 0 ? opts.trainCm : 0;
+                var revTravel = Math.max(0, rev.length - trainCm);
+                if (revTravel + 50 < fwd.length) { found = rev; found.reversed = true; }
+                else { found = fwd; found.reversed = false; }
+            } else if (fwd) { found = fwd; found.reversed = false; }
+            else if (rev) { found = rev; found.reversed = true; }
         }
         if (!found) return { error: "no drivable route from the train to there", start: s0, dest: d0 };
         found.start = s0; found.dest = d0; found.ms = Date.now() - t0;

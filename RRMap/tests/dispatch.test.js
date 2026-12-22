@@ -94,7 +94,16 @@ test("payload: refusals and a long route fitted under the inbox byte budget", ()
     const cars = trainCars("1", 4000);
     assert.match(D.buildRoute({ route: { result: { error: "x" } }, cars: cars, loco: cars[0] }).error, /trace a route/);
     const rt = routeOf(cars, { x: 25000, y: 2700 });
-    assert.match(D.buildRoute({ route: Object.assign({}, rt, { result: Object.assign({}, rt.result, { reversed: true }) }), cars: cars, loco: cars[0] }).error, /backing up/);
+    const backCars = trainCars("1", 4000);
+    const gBack = R.buildGraph(yard());
+    const backRes = R.routeFrom(gBack, { x: backCars[0].x, y: backCars[0].y, hx: 1, hy: 0 }, { x: 500, y: 0 }, { allowReverse: true, trainCm: 1200 });
+    assert.ok(!backRes.error && backRes.reversed, backRes.error || "expected a backing route");
+    const backRt = { flip: false, dest: { x: 500, y: 0 }, result: backRes, profile: R.gradeProfile(gBack, backRes, {}),
+        plan: R.switchPlan(backRes, () => 0, (id) => id) };
+    const backPay = D.buildRoute({ route: backRt, cars: backCars, loco: backCars[0] });
+    assert.ok(!backPay.error, backPay.error);
+    assert.strictEqual(backPay.args.head_car, "1B", "backing: head car is the rear of the train");
+    assert.ok(backPay.args.head_cm > 1000, "chain from the loco to the backing end");
     assert.match(D.buildRoute({ route: rt, cars: cars, loco: { id: "FF" } }).error, /not in the routed train/);
     assert.match(D.buildRoute({ route: rt, cars: [], loco: null }).error, /not in the current snapshot/);
     // synthetic long wiggly route: 4000 profile points over 250 pieces, 120 switches
@@ -582,11 +591,15 @@ test("autopilot-ui: cruise from the loco panel sends the train's route when one 
     assert.strictEqual(h.sent[1].args.mode, "cruise");
     assert.strictEqual(h.sent[1].args.switches.length, 1);
     assert.strictEqual(h.sent[1].args.line_ahead, true);
-    // a route the payload can't use (backing up): plain cruise, with a note
-    rt = Object.assign({}, rt, { result: Object.assign({}, rt.result, { reversed: true }) });
+    // a backing route is sent with cruise too (the payload is built from the backing end)
+    const backCars = h.t.consistOf(h.t.frameById("1A")).cars;
+    const gBack = R.buildGraph(yard());
+    const backRes = R.routeFrom(gBack, { x: backCars[0].x, y: backCars[0].y, hx: 1, hy: 0 }, { x: 500, y: 0 }, { allowReverse: true, trainCm: 1200 });
+    rt = { flip: false, dest: { x: 500, y: 0 }, result: backRes, profile: R.gradeProfile(gBack, backRes, {}),
+        plan: R.switchPlan(backRes, () => 0, (id) => id), lineAhead: true };
     btn(p, /^Engage cruise$/).listeners.click();
-    assert.strictEqual(h.sent[2].args.switches, undefined);
-    assert.ok(h.sent[2].args.points === undefined);
+    assert.ok(h.sent[2].args.points && h.sent[2].args.points.length >= 2, "backing cruise carries the route");
+    assert.strictEqual(h.sent[2].args.head_car, backCars[backCars.length - 1].id);
 });
 
 test("index.html loads dispatch.js after autopilot.js and before autopilot-ui.js; map.js passes routeForTrain", () => {

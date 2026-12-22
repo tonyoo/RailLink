@@ -339,6 +339,21 @@ check("2-loco auto-stop: arrived within the 3 m stop zone", st.phase == "arrived
 check("2-loco auto-stop: both locos end with regulator 0 and full brake", loco(r, 1).reg == 0 and loco(r, 2).reg == 0 and loco(r, 1).brake == 1 and loco(r, 2).brake == 1)
 t = tr(r)
 check("2-loco auto-stop: same regulator / brake on both all the way", all(abs(p["reg1"] - p["reg2"]) < 0.011 and abs(p["brake1"] - p["brake2"]) < 0.011 for p in t))
+# MU auto-stop from neutral: lead set for the route, helper = lead x facing
+L, r = rig({"cars": train({1: False, 2: True}, 8), "train_kg": 400000})
+r.graph()
+ok, msg = ap_cmd(L, r, {"action": "engage", "id": r.id(1), "mode": "auto_stop", "target_ms": 8, "points": pts,
+                        "stop_cm": 180000, "tol_cm": 300, "hold_pressure": False})
+check("MU auto-stop from neutral sets the lead reverser: " + str(msg), ok and abs(loco(r, 1).rev - 1.0) < 0.02, "rev %.2f" % loco(r, 1).rev)
+check("MU auto-stop from neutral sets the reversed helper to -1.00", abs(loco(r, 2).rev + 1.0) < 0.02, "rev %.2f" % loco(r, 2).rev)
+# lead already in reverse from rest: flip lead, helper follows
+L, r = rig({"cars": train({1: False, 2: True}, 8), "train_kg": 400000})
+loco(r, 1).rev = -0.55
+r.graph()
+ok, msg = ap_cmd(L, r, {"action": "engage", "id": r.id(1), "mode": "auto_stop", "target_ms": 8, "points": pts,
+                        "stop_cm": 180000, "tol_cm": 300, "hold_pressure": False})
+check("MU auto-stop flips a backwards lead to +0.55", ok and abs(loco(r, 1).rev - 0.55) < 0.02, "rev %.2f" % loco(r, 1).rev)
+check("MU auto-stop helper follows the flipped lead (reversed facing -> -0.55)", abs(loco(r, 2).rev + 0.55) < 0.02, "rev %.2f" % loco(r, 2).rev)
 
 # ================================================================ 5. status for the map, export wiring
 L, r = rig({"cars": train({1: False, 2: True}, 4)})

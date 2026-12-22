@@ -82,11 +82,51 @@
         return !!(role && (role.local || role.role === "full"));
     }
 
+    // Cars and profile in the order the train will travel. A reversed (backing) route is stored from the
+    // routed start heading backward; travel then leads with the other end, so cars are reversed and the
+    // profile / curves are trimmed to that backing end. along then increases as the train backs up, and
+    // stop_cm is the travel that puts the backing end on the flag.
+    function travelPrep(route, cars) {
+        var list = (cars || []).slice();
+        var profile = route && route.profile;
+        var curve = route && route.curve;
+        var d0 = 0;
+        if (route && route.result && route.result.reversed && list.length) {
+            list.reverse();
+            var pts = profile && profile.points;
+            if (pts && pts.length >= 2 && list[0] && list[0].x != null && list[0].y != null) {
+                var best = 0, bd = Infinity, i;
+                for (i = 0; i < pts.length; i++) {
+                    var dd = dist2d(pts[i], list[0]);
+                    if (dd < bd) { bd = dd; best = i; }
+                }
+                if (best > pts.length - 2) best = Math.max(0, pts.length - 2);
+                d0 = num(pts[best].d) || 0;
+                var np = [];
+                for (var j = best; j < pts.length; j++) {
+                    var p = pts[j];
+                    np.push({ d: (num(p.d) || 0) - d0, x: p.x, y: p.y, z: p.z, seg: p.seg, grade: p.grade });
+                }
+                profile = { points: np, length: np.length ? np[np.length - 1].d : 0 };
+                if (curve && curve.segments) {
+                    curve = {
+                        segments: curve.segments.map(function (s) {
+                            return { a: s.a - d0, b: s.b - d0, r: s.r };
+                        }).filter(function (s) { return s.b > 0; }),
+                        length: Math.max(0, (curve.length || 0) - d0)
+                    };
+                }
+            }
+        }
+        return { cars: list, profile: profile, curve: curve, d0: d0 };
+    }
+
     // Build the auto-stop command from route-ui's state.
-    //   route: { result, plan, profile, flip }   cars: consist cars in route order (cars[0] = the routed end)
+    //   route: { result, plan, profile, flip }   cars: consist cars in route order (cars[0] = the routed start)
     //   loco: the frame that will drive          targetMs: m/s          tolCm: stop zone (default 300)
-    // The polyline runs from the loco along its own train to the routed end, then along the route. The loco has
-    // to travel (total - chain) for the routed end to reach the destination: that is stop_cm.
+    // The polyline runs from the loco along its own train to the leading end of travel, then along the route.
+    // The loco has to travel (total - chain) for that end to reach the destination: that is stop_cm.
+    // A backing route is built from the backing end (travelPrep).
     // XZX-45: RailDispatch (dispatch.js) builds the route part with switches and track pieces; looked up when used
     // (dispatch.js itself uses this file).
     function Dsp() {
@@ -98,12 +138,13 @@
     function buildAutoStop(o) {
         var route = o.route, cars = o.cars || [], loco = o.loco;
         if (!route || !route.result || route.result.error) return { error: "trace a route first" };
-        if (route.result.reversed) return { error: "the route starts by backing up; use Flip direction so it heads out from the end that leads" };
         var warn = misalignedWarning(route.plan);
         if (warn && !(o.dispatch && o.lineAhead !== false)) return { error: warn };
         // XZX-50: allowed when RRWorld lines each pass as the train approaches (it waits for the train to clear the first)
         if (!(o.dispatch && o.lineAhead !== false) && route.plan && route.plan.conflicts && route.plan.conflicts.length) return { error: "the route uses a switch twice in different directions" };
-        var prof = route.profile && route.profile.points;
+        var prep = travelPrep(route, cars);
+        cars = prep.cars;
+        var prof = prep.profile && prep.profile.points;
         if (!prof || prof.length < 2) return { error: "route profile not ready" };
         if (!loco || !loco.loco) return { error: "no locomotive in this train" };
         var li = -1;
@@ -126,7 +167,7 @@
         if (target == null || target < 0.5) return { error: "set a target speed first" };
         var rb = null;
         if (o.dispatch && Dsp()) {
-            rb = Dsp().buildRoute({ route: route, cars: cars, loco: loco, lineAhead: o.lineAhead !== false, extraBytes: 260, maxPoints: o.maxPoints,
+            rb = Dsp().buildRoute({ route: route, cars: o.cars, loco: loco, lineAhead: o.lineAhead !== false, extraBytes: 260, maxPoints: o.maxPoints,
                 curve: o.curve !== false });
             if (rb.error) return { error: rb.error };
             chainLen = rb.chainCm;
@@ -148,10 +189,10 @@
         if (locoKg > 0) args.loco_mass_kg = Math.round(locoKg);
         if (typeof o.holdPressure === "boolean") args.hold_pressure = o.holdPressure;   // XZX-44
         if (typeof o.curveSlowdown === "boolean") args.curve_slowdown = o.curveSlowdown;   // XZX-48
-        if (!rb && o.curve !== false && route.curve && route.curve.segments && route.curve.segments.length && Crv()) {
+        if (!rb && o.curve !== false && prep.curve && prep.curve.segments && prep.curve.segments.length && Crv()) {
             // XZX-48 without dispatch.js: profile distance -> along this polyline, scaled (the fit keeps the length)
-            var plen = route.curve.length || prof[prof.length - 1].d || 1, k = (total - chainLen) / plen;
-            args.curve = Crv().rows(route.curve.segments, function (d) { return chainLen + d * k; });
+            var plen = prep.curve.length || prof[prof.length - 1].d || 1, k = (total - chainLen) / plen;
+            args.curve = Crv().rows(prep.curve.segments, function (d) { return chainLen + d * k; });
             var tcm = 0;
             for (var q = 1; q < cars.length; q++) if (cars[q].x != null && cars[q - 1].x != null) tcm += Math.hypot(cars[q].x - cars[q - 1].x, cars[q].y - cars[q - 1].y);
             args.head_cm = Math.round(chainLen);
@@ -387,6 +428,7 @@
         MPH_PER_MS: MPH_PER_MS, MAX_POINTS: MAX_POINTS, SIMPLIFY_CM: SIMPLIFY_CM,
         msToMph: msToMph, mphToMs: mphToMs, simplify: simplify, fitPoints: fitPoints, polyLength: polyLength,
         pickLoco: pickLoco, misalignedWarning: misalignedWarning, canControl: canControl,
+        travelPrep: travelPrep,
         buildAutoStop: buildAutoStop, buildCruise: buildCruise, statusFor: statusFor, fmtFeet: fmtFeet,
         isSteam: isSteam, steamText: steamText, steamLow: steamLow, fireText: fireText, fireLow: fireLow, buildHoldPressure: buildHoldPressure, holdLabel: holdLabel,
         buildCurveSlowdown: buildCurveSlowdown, curveLabel: curveLabel, curveText: curveText, buildCurveAhead: buildCurveAhead   // XZX-48

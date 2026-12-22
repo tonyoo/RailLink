@@ -235,8 +235,16 @@
             var sw = switchIndex();
             if (force || moved || !route.result || route.graph !== g) {
                 var dest = route.dest.spot && route.graph === g ? route.dest.spot : { x: route.dest.x, y: route.dest.y };
+                var carsOrd = ti.consist && ti.consist.cars ? ti.consist.cars : [];
+                if (route.flip) carsOrd = carsOrd.slice().reverse();
+                var trainCm = 0;
+                for (var ci = 1; ci < carsOrd.length; ci++) {
+                    if (carsOrd[ci] && carsOrd[ci - 1] && carsOrd[ci].x != null && carsOrd[ci - 1].x != null) {
+                        trainCm += Math.hypot(carsOrd[ci].x - carsOrd[ci - 1].x, carsOrd[ci].y - carsOrd[ci - 1].y);
+                    }
+                }
                 var res = R.routeFrom(g, { x: ti.front.x, y: ti.front.y, hx: ti.hx, hy: ti.hy }, dest,
-                    { stateOf: sw.stateOf, allowReverse: true, maxSnap: 3000, maxDestSnap: route.dest.snapCm || 20000 });
+                    { stateOf: sw.stateOf, allowReverse: true, trainCm: trainCm, maxSnap: 3000, maxDestSnap: route.dest.snapCm || 20000 });
                 route.result = res;
                 route.graph = g;
                 route.at = { x: ti.front.x, y: ti.front.y };
@@ -376,7 +384,7 @@
             var autos = Ap() ? Ap().activeAutopilots(w).filter(function (e) { return e.has_route; }) : [];
             var now = Date.now();
             routes.forEach(function (rt) {
-                var need = autos.length > 0 && rt.result && !rt.result.error && !rt.result.reversed && !apActive(rt);
+                var need = autos.length > 0 && rt.result && !rt.result.error && !apActive(rt);
                 if (!need) { if (rt.watchId) unwatch(rt); return; }
                 var ti = rt.train || trainInfo(rt);
                 if (!ti || !ti.consist) return;
@@ -569,7 +577,7 @@
                 return;
             }
             var startEnd = route.flip ? "rear end" : "front";
-            row(panel, "Start", "train " + startEnd + (r.reversed ? ", backing up (no route ahead)" : ", heading out"));
+            row(panel, "Start", "train " + startEnd + (r.reversed ? ", backing up" : ", heading out"));
             row(panel, "Length", R.fmtDist(r.length));
             var p = route.profile;
             if (p && p.points.length) {
