@@ -14,10 +14,11 @@
 --
 -- Controls: the same host-side setters engine_control uses (commands.lua CONTROL_METHODS): regulator
 -- ControlsSetRegulatorValue / SetRegulatorValue, brake ControlsSetBrakeValue / SetBrakeValue, tried in that order
--- with a readback, and the one that sticks is kept for the session. The lead's reverser is NEVER written (XZX-44: except by the cutoff hold below): cruise runs
--- in the direction the reverser is already set to, and moving the reverser counts as a manual override. (XZX-37:
--- only the helpers' reversers are set, once at engage, to lead x facing, with ControlsSetReverserValue /
--- SetReverserValue.)
+-- with a readback, and the one that sticks is kept for the session. Plain cruise (no route) never writes the
+-- lead's reverser: the driver sets the direction first. Auto-stop, and cruise that carries a route, set the
+-- lead's reverser to match the route (front +1 / rear -1) at engage, then helpers to lead x relative facing.
+-- After engage, moving the reverser counts as a manual override. XZX-44 cutoff hold may still change the
+-- size of the reverser in that direction.
 --
 -- XZX-63: after the autopilot releases the brake, the air brakes of a long train take a long time to bleed off and the
 -- brake readback can drift back toward the applied value meanwhile. That drift is not a manual override: see
@@ -247,6 +248,46 @@ return function(config, util, ipc, export, mu, dispatch, curve)
             end
         end
         return ba, bd, bs
+    end
+
+    -- Position at a distance along the route (linear between points).
+    local function xy_at(r, along)
+        local i = 1
+        while i < r.n - 1 and r.cum[i + 1] < along do i = i + 1 end
+        local L = r.cum[i + 1] - r.cum[i]
+        local t = L > 0 and clamp((along - r.cum[i]) / L, 0, 1) or 0
+        return r.x[i] + (r.x[i + 1] - r.x[i]) * t, r.y[i] + (r.y[i + 1] - r.y[i]) * t
+    end
+    -- +1 if the route leaves out the loco's front, -1 if it leaves out the rear. Yaw 0 = +X, same as the map.
+    -- Uses the current polyline segment so a fold a few metres ahead (switchback apex) does not flip the heading.
+    local function route_rev_dir(car, r, along, seg)
+        local yaw = util.actor_yaw(car)
+        if yaw == nil then return nil, "loco facing not readable" end
+        local i = clamp(seg or 1, 1, r.n - 1)
+        local rx, ry = r.x[i + 1] - r.x[i], r.y[i + 1] - r.y[i]
+        if math.abs(rx) + math.abs(ry) < 1 and i < r.n - 1 then
+            i = i + 1
+            rx, ry = r.x[i + 1] - r.x[i], r.y[i + 1] - r.y[i]
+        end
+        if math.abs(rx) + math.abs(ry) < 1 and i > 1 then
+            i = i - 1
+            rx, ry = r.x[i + 1] - r.x[i], r.y[i + 1] - r.y[i]
+        end
+        local rlen = math.sqrt(rx * rx + ry * ry)
+        if rlen < 1 then return nil, "route too short to tell the direction" end
+        local rad = yaw * math.pi / 180
+        local dot = (math.cos(rad) * rx + math.sin(rad) * ry) / rlen
+        if math.abs(dot) < 0.2 then return nil, "could not tell whether the route leaves the loco's front or rear" end
+        return dot >= 0 and 1 or -1
+    end
+    -- Write the lead reverser and remember the readback as rev_w (not a manual override).
+    local function write_lead_rev(s, value)
+        local ok, got = set_control(s, "rev", value)
+        local now = read_rev(s)
+        if now ~= nil then s.rev_w = now elseif ok then s.rev_w = got end
+        if not ok then return false, "could not set the reverser" end
+        s.rev0 = s.rev_w or value
+        return true
     end
 
     -- Elevation at a distance along the route (linear between points).
@@ -738,16 +779,9 @@ return function(config, util, ipc, export, mu, dispatch, curve)
         s.rev0 = read_rev(s)
         if s.reg_w == nil then return false, "regulator not readable on this loco" end
         if s.brake_w == nil then return false, "brake not readable on this loco" end
-        if s.rev0 == nil or math.abs(s.rev0) < cfg("autopilot_min_reverser", 0.1) then
-            return false, "put the reverser in gear (the direction to drive) first; the autopilot never moves it"
-        end
+        if s.rev0 == nil then return false, "reverser not readable on this loco" end
         s.reg_cmd, s.brake_cmd = s.reg_w, s.brake_w
-        -- XZX-44: cutoff pressure hold. The driver's reverser at engage gives only the direction; its sign never
-        -- changes. With the hold on the reverser is moved (rate-limited) to the 0.8 baseline.
         s.rev_w = s.rev0
-        s.dir = s.rev0 >= 0 and 1 or -1
-        s.cut_set = math.abs(s.rev0)
-        s.cut = s.cut_set
         s.cut_floor = math.max(cfg("autopilot_cutoff_min", 0.2), 0.1)
         s.cut_limit = clamp(cfg("autopilot_cutoff_cruise", 0.8), 0.1, 1)
         if args.hold_pressure ~= nil then s.hold = args.hold_pressure == true
@@ -802,7 +836,33 @@ return function(config, util, ipc, export, mu, dispatch, curve)
                 local half = cfg("autopilot_car_half_m", 7) * 100
                 s.curve = { segs = segs, lo = head - train - half, hi = head + half }
             end
+            -- Set the reverser to the route: +1 out the loco's front, -1 out the rear.
+            local want, whyd = route_rev_dir(car, r, along, seg)
+            if not want then return false, whyd end
+            local minr = cfg("autopilot_min_reverser", 0.1)
+            local cur_dir = math.abs(s.rev0) >= minr and (s.rev0 >= 0 and 1 or -1) or 0
+            local spd = math.abs(util.read_number(car, "VelocityMetersPerSecond") or 0)
+            -- Already rolling the wrong way: flipping the reverser at speed is unsafe; ask the driver to stop.
+            if spd > cfg("autopilot_rev_set_max_ms", 2.0) and cur_dir ~= want then
+                return false, "stop the train first (under 4 mph); it is moving and the reverser is not set for this route"
+            end
+            if cur_dir ~= want then
+                local mag
+                if cur_dir ~= 0 then mag = math.abs(s.rev0)
+                elseif s.hold and s.boiler then mag = cfg("autopilot_cutoff_cruise", 0.8)
+                else mag = 1.0 end
+                local okw, whyw = write_lead_rev(s, want * mag)
+                if not okw then return false, whyw end
+            end
+        elseif math.abs(s.rev0) < cfg("autopilot_min_reverser", 0.1) then
+            return false, "put the reverser in gear (the direction to drive) first; the autopilot never moves it"
         end
+        -- XZX-44: cutoff pressure hold. The reverser sign at engage is the driving direction and never changes
+        -- after that. With the hold on the reverser is moved (rate-limited) to the 0.8 baseline.
+        s.rev_w = s.rev0
+        s.dir = s.rev0 >= 0 and 1 or -1
+        s.cut_set = math.abs(s.rev0)
+        s.cut = s.cut_set
         -- XZX-37: the other locos of the train (MU sync on): reverser = lead x relative facing, same regulator / brake
         s.helpers = {}
         if mu and mu.helpers_for then

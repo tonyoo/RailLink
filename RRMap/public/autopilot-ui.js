@@ -499,8 +499,7 @@
             var mph = storedMph(loco ? loco.id : route.trainId);
             var acts = el("div", "actions");
             var st = A.statusForWorld(world(), loco ? loco.id : null, nowSec());
-            var blocked = why || warn || (!loco ? "No locomotive in this train." : "") ||
-                (route.result.reversed ? "The route starts by backing up; use Flip direction." : "");
+            var blocked = why || warn || (!loco ? "No locomotive in this train." : "");
             var b1 = button(acts, "Auto-stop at destination (" + mph + " mph)", function () {
                 var built = A.buildAutoStop({ route: route, cars: cars, loco: loco, targetMs: A.mphToMs(storedMph(loco ? loco.id : route.trainId)),
                     holdPressure: A.isSteam(loco) ? storedHold() : undefined,
@@ -509,14 +508,14 @@
                 if (built.error) { host.setHint("Auto-stop: " + built.error); return; }
                 send(built.args, "Auto-stop (" + A.fmtFeet(built.stopCm) + (built.switches ? ", " + built.switches + " switch" + (built.switches === 1 ? "" : "es") + " lined as it approaches" : "") + ")");
             }, { cls: "primary", disabled: !!blocked,
-                title: blocked || "Drives to the destination at up to the cruise target speed and stops there. Set the reverser first; moving any lever yourself hands control back." });
+                title: blocked || "Drives to the destination at up to the cruise target speed and stops there. Sets the reverser to match the route; moving any lever yourself hands control back." });
             b1.id = "route-autostop";
             if (st.active) button(acts, "Disengage", function () { disengage(loco.id); });
             box.appendChild(acts);
             if (blocked && !warn) box.appendChild(el("p", "route-note", blocked));
             box.appendChild(el("p", "route-note", ahead
-                ? "Top speed is the cruise target from the loco panel. Set the reverser, then engage; switches are lined as the train approaches."
-                : "Top speed is the cruise target from the loco panel. Line the switches, set the reverser, then engage."));
+                ? "Top speed is the cruise target from the loco panel. Auto-stop sets the reverser to match the route; switches are lined as the train approaches."
+                : "Top speed is the cruise target from the loco panel. Line the switches, then engage; auto-stop sets the reverser to match the route."));
         }
 
         // Ids of the train a frame belongs to: the frame itself plus every car coupled to it.

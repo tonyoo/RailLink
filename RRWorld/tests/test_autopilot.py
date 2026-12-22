@@ -272,9 +272,10 @@ check("off route: regulator 0, brake %.2f" % r.st.brake, r.st.reg <= 0.001 and a
 pts = straight(2000)
 L, r = rig({"points": pts, "train_kg": 300000, "rev": -0.6, "start_cm": 50000})
 ok, msg = engage(L, r, {"action": "engage", "id": ID, "mode": "auto_stop", "target_ms": 8, "points": pts, "stop_cm": 190000})
-r.run(60)
+check("auto-stop from rest with the reverser backwards: engages and flips the reverser", ok and r.st.rev > 0.5, "%s rev %.2f" % (msg, r.st.rev))
+r.run(400)
 st = r.ap.status()
-check("reverser set the wrong way: stops with a reason", not st.active and "moving away" in st.reason, st.reason)
+check("auto-stop after flipping a backwards reverser: arrived", st.phase == "arrived" and not st.active, "phase %s reason %s" % (st.phase, st.reason))
 
 # ---------------------------------------------------------------- 6b. turnarounds: moving away along the route is not "moving away from the destination"
 # A loop, wye or switchback follows the route while straight-line distance to the stop grows, and the
@@ -320,33 +321,32 @@ check_follow("bow away then curve back", polyline([(0, 0), (0, 18000), (30000, 1
 
 def check_wrong(label, pts, secs=25, **sc):
     start = sc.get("start_cm", 0)
+    sc = dict(sc)
+    sc.setdefault("v0", 8)
     r, ok, msg, total, stop = run_auto(pts, secs, **sc)
-    check("wrong way %s: engages" % label, ok, str(msg)[:140])
-    if not ok:
-        return
-    st = r.ap.status()
-    check("wrong way %s: stops because it is moving away" % label,
-          not st.active and "moving away" in str(st.reason), "phase %s reason %s s %.0f" % (st.phase, st.reason, r.st.s))
+    check("wrong way %s: refused while moving with the reverser against the route" % label,
+          (not ok) and "stop the train first" in str(msg), str(msg)[:140])
     check("wrong way %s: did not run the route on to the destination" % label, r.st.s < start + 300,
           "ended at %.0f cm (started %.0f)" % (r.st.s, start))
 
-# reverser backward on the outbound leg of a route that later folds back on itself
-check_wrong("on a switchback, from rest", polyline([(0, 0), (20000, 0), (0, 0), (-8000, 0)], 1000),
-            rev=-0.7, start_cm=6000)
-# already moving; still well before the apex, so the return pass must not be treated as progress
+# already moving the wrong way: refuse rather than flip the reverser at speed
 check_wrong("on a switchback, already at speed", polyline([(0, 0), (20000, 0), (0, 0), (-8000, 0)], 1000),
             rev=-0.7, start_cm=14000, v0=8, secs=15)
-# 15 m short of the apex and already moving: the return leg is within a few seconds' travel if the
-# projection jumped the fold, and must not be counted as progress
 check_wrong("15 m short of the apex, at speed", [[0, 0, 0], [20000, 0, 0], [0, 0, 0], [-8000, 0, 0]],
             rev=-0.7, start_cm=18500, v0=8, secs=15)
-# one fast step short of the apex (8 m/s * 0.2 s = 1.6 m). Backing up must not latch onto the return.
 check_wrong("one step short of the apex", [[0, 0, 0], [20000, 0, 0], [0, 0, 0], [-8000, 0, 0]],
             rev=-0.7, start_cm=19840, v0=8, secs=15)
-# bow with no fold: backing away is still wrong even though the path ahead bends away from the stop
 check_wrong("on a bow that leaves the straight line to the stop",
             polyline([(0, 0), (0, 15000), (25000, 15000), (25000, 0)], 2000),
             rev=-0.7, start_cm=4000)
+
+# from rest, a backwards reverser is flipped and the turnaround is followed
+r, ok, msg, total, stop = run_auto(polyline([(0, 0), (20000, 0), (0, 0), (-8000, 0)], 1000), 180,
+                                  rev=-0.7, start_cm=6000)
+check("switchback from rest with reverser backwards: engages after the flip", ok and r.st.rev > 0.5, str(msg)[:140])
+if ok:
+    check("switchback from rest with reverser backwards: arrived", r.ap.status().phase == "arrived",
+          "phase %s reason %s" % (r.ap.status().phase, r.ap.status().reason))
 
 # ---------------------------------------------------------------- 7. engage checks / disengage / idle cost
 L, r = rig({"points": straight(2000), "rev": 0.0})
@@ -513,6 +513,56 @@ process.stdout.write(JSON.stringify(AP.buildAutoStop({ route, cars, loco: cars[1
           st.phase == "arrived" and abs(miss) <= args["tol_cm"], "miss %.1f m, %s" % (miss / 100, st.reason))
 else:
     print("SKIP end to end (node or RRMap/public/autopilot.js not found)")
+
+# ---------------------------------------------------------------- 11. auto-set reverser on a route; backing
+# Neutral + hold pressure on a steam loco -> 0.8 in the route direction
+pts = straight(1500)
+L, r = rig({"points": pts, "train_kg": 120000, "rev": 0.0, "boiler": {"pmax": 160, "p0": 160}})
+ok, msg = engage(L, r, {"action": "engage", "id": ID, "mode": "auto_stop", "target_ms": 8, "points": pts,
+                        "stop_cm": 140000, "tol_cm": 300, "hold_pressure": True})
+check("auto-stop from neutral, hold pressure on: reverser set to 0.80: %s" % msg, ok and abs(r.st.rev - 0.8) < 0.02, "rev %.2f" % r.st.rev)
+# Neutral, hold off -> 1.0
+L, r = rig({"points": pts, "train_kg": 120000, "rev": 0.0})
+ok, msg = engage(L, r, {"action": "engage", "id": ID, "mode": "auto_stop", "target_ms": 8, "points": pts,
+                        "stop_cm": 140000, "tol_cm": 300, "hold_pressure": False})
+check("auto-stop from neutral, hold pressure off: reverser set to 1.00: %s" % msg, ok and abs(r.st.rev - 1.0) < 0.02, "rev %.2f" % r.st.rev)
+# Already in gear the right way: leave the cutoff
+L, r = rig({"points": pts, "train_kg": 120000, "rev": 0.55})
+ok, msg = engage(L, r, {"action": "engage", "id": ID, "mode": "auto_stop", "target_ms": 8, "points": pts,
+                        "stop_cm": 140000, "tol_cm": 300, "hold_pressure": False})
+check("auto-stop already in gear the right way: reverser left at 0.55", ok and abs(r.st.rev - 0.55) < 0.02, "rev %.2f" % r.st.rev)
+# Opposite gear from rest: flip, keep the magnitude
+L, r = rig({"points": pts, "train_kg": 120000, "rev": -0.55})
+ok, msg = engage(L, r, {"action": "engage", "id": ID, "mode": "auto_stop", "target_ms": 8, "points": pts,
+                        "stop_cm": 140000, "tol_cm": 300, "hold_pressure": False})
+check("auto-stop opposite gear from rest: flipped to +0.55", ok and abs(r.st.rev - 0.55) < 0.02, "rev %.2f" % r.st.rev)
+# Backing: loco faces -X (yaw 180), route runs +X, so the route leaves out the rear -> reverser -1
+L, r = rig({"points": pts, "train_kg": 120000, "rev": 0.0, "yaw": 180})
+ok, msg = engage(L, r, {"action": "engage", "id": ID, "mode": "auto_stop", "target_ms": 8, "points": pts,
+                        "stop_cm": 140000, "tol_cm": 300, "hold_pressure": False})
+check("backing auto-stop from neutral: reverser set to -1.00: %s" % msg, ok and abs(r.st.rev + 1.0) < 0.02, "rev %.2f" % r.st.rev)
+if ok:
+    r.run(500)
+    st = r.ap.status()
+    miss = r.st.s - 140000
+    check("backing auto-stop: arrived within 3 m", st.phase == "arrived" and abs(miss) <= 300, "miss %.1f m, %s" % (miss / 100, st.reason))
+    check("backing auto-stop: along increased (s %.0f)" % r.st.s, r.st.s > 100000)
+# Cruise with no route still refuses neutral
+L, r = rig({"points": pts, "rev": 0.0})
+ok, msg = engage(L, r, {"action": "engage", "id": ID, "mode": "cruise", "target_ms": 8})
+check("plain cruise still refuses a neutral reverser", not ok and "reverser" in msg, msg)
+# Cruise with a route sets the reverser
+L, r = rig({"points": pts, "rev": 0.0})
+ok, msg = engage(L, r, {"action": "engage", "id": ID, "mode": "cruise", "target_ms": 8, "points": pts})
+check("cruise with a route sets a neutral reverser: %s" % msg, ok and abs(r.st.rev) >= 0.8, "rev %.2f" % r.st.rev)
+# Wrong-way at speed is refused
+L, r = rig({"points": pts, "train_kg": 120000, "rev": -0.7, "v0": 6, "start_cm": 20000})
+ok, msg = engage(L, r, {"action": "engage", "id": ID, "mode": "auto_stop", "target_ms": 8, "points": pts, "stop_cm": 140000})
+check("auto-stop refused when already moving with the reverser against the route", not ok and "stop the train first" in msg, msg)
+# Setter that does not stick
+L, r = rig({"points": pts, "rev": 0.0, "rev_stuck": True})
+ok, msg = engage(L, r, {"action": "engage", "id": ID, "mode": "auto_stop", "target_ms": 8, "points": pts, "stop_cm": 140000})
+check("auto-stop refused when the reverser setter does not stick", not ok and "reverser" in msg, msg)
 
 print()
 print("FAILED %d" % fails if fails else "ALL PASS")

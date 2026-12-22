@@ -21,6 +21,10 @@ return function(scripts_dir, sc)
         R.cum[i] = R.cum[i - 1] + math.sqrt((b[1] - a[1]) ^ 2 + (b[2] - a[2]) ^ 2)
     end
     R.total = R.cum[#R.pts]
+    -- Default yaw faces the route at the start, so a northbound path is not treated as sideways.
+    if sc.yaw == nil and #R.pts >= 2 then
+        sc.yaw = math.deg(math.atan(R.pts[2][2] - R.pts[1][2], R.pts[2][1] - R.pts[1][1]))
+    end
     local function at(s)
         s = math.max(0, math.min(R.total, s))
         local i = 1
@@ -35,7 +39,7 @@ return function(scripts_dir, sc)
 
     local st = {
         s = sc.start_cm or 0, v = sc.v0 or 0, reg = sc.reg0 or 0, brake = sc.brake0 or 0, rev = sc.rev or 0.6,
-        slip = false, dead = false, lateral = 0, writes = 0, t = 0,
+        yaw = sc.yaw or 0, slip = false, dead = false, lateral = 0, writes = 0, t = 0,
     }
     local mass = (sc.train_kg or 200000)
     local loco_kg = sc.loco_kg or 60000
@@ -77,7 +81,7 @@ return function(scripts_dir, sc)
         IsValid = function() return not st.dead end,
         GetFullName = function() return "BP_Loco_C /Game/Maps/Mainland.Mainland:PersistentLevel.BP_Loco_C_1" end,
         GetAddress = function() return 0xABC123 end,
-        K2_GetActorRotation = function() return { Pitch = st.pitch or 0, Roll = st.roll or 0, Yaw = 0 } end,
+        K2_GetActorRotation = function() return { Pitch = st.pitch or 0, Roll = st.roll or 0, Yaw = st.yaw or 0 } end,
         K2_GetActorLocation = function()
             local x, y, z = at(st.s)
             return { X = x, Y = y + st.lateral, Z = z }
@@ -113,8 +117,24 @@ return function(scripts_dir, sc)
     end
 
     local trace = {}
+    -- Face relative to the route's starting heading. The loco turns with the route, so +along stays
+    -- +along after a switchback; only a loco that starts facing the other way (backing) inverts this.
+    local start_face = 1
+    do
+        local s0 = sc.start_cm or 0
+        local x1, y1 = at(s0)
+        local x2, y2 = at(math.min(R.total, s0 + 200))
+        if math.abs(x2 - x1) + math.abs(y2 - y1) < 1 then
+            x1, y1 = at(math.max(0, s0 - 200))
+            x2, y2 = at(s0)
+        end
+        local yaw = math.rad(st.yaw or 0)
+        local dot = math.cos(yaw) * (x2 - x1) + math.sin(yaw) * (y2 - y1)
+        start_face = dot >= 0 and 1 or -1
+    end
     local function physics(dt)
-        local dir = st.rev >= 0 and 1 or -1
+        -- +reverser moves out the loco's front; along the route that is +s when the loco faces the route
+        local dir = (st.rev >= 0 and 1 or -1) * start_face
         local _, _, _, grade = at(st.s)
         -- traction: regulator share of the force limit, capped by power at speed, x reverser magnitude
         local want = st.reg * math.min(F_max, P_max / math.max(st.v, 1)) * math.min(1, math.abs(st.rev) / 0.5)
