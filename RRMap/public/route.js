@@ -479,10 +479,44 @@
         return out;
     }
 
-    // Route from a train: heading out first, then (if opts.allowReverse) backing up.
-    // When both exist, the shorter travel wins so a destination behind the train is not sent round a long
-    // loop or wye. Reverse travel is the reverse path minus opts.trainCm (the path from the front runs
-    // back through the train). Ties keep heading out. Flip direction still routes from the other end.
+    // Heading of `from` on snapped spot s0: +1 along +t, -1 along -t, or null when no heading is known.
+    function headingDir(graph, s0, from) {
+        if (!(from && (from.hx || from.hy))) return null;
+        var tg = tangentAt(graph, s0);
+        var dot = tg.x * (from.hx || 0) + tg.y * (from.hy || 0);
+        return dot >= 0 ? 1 : -1;
+    }
+
+    // Consecutive segments of one driving leg must meet, keep a consistent travel direction, and never
+    // reverse ~180° on a joint (that would be a mid-leg U-turn the train cannot drive).
+    function segsContinuous(graph, segments) {
+        var segs = segments || [];
+        for (var i = 1; i < segs.length; i++) {
+            var a = segs[i - 1], b = segs[i];
+            if (!a || !b || a.geom == null || b.geom == null) return false;
+            var ga = graph.geoms[a.geom], gb = graph.geoms[b.geom];
+            if (!ga || !gb) return false;
+            var pa = curveAt(ga.g, a.tb), pb = curveAt(gb.g, b.ta);
+            // Snapshot joints can sit a few metres apart; a disconnected stitch jumps much farther.
+            if (Math.hypot(pa.x - pb.x, pa.y - pb.y) > 5000) return false;
+            if (a.length < 1 || b.length < 1) continue;
+            var da = curveD(ga.g, a.tb), db = curveD(gb.g, b.ta);
+            if (a.tb < a.ta) { da = neg(da); }
+            if (b.tb < b.ta) { db = neg(db); }
+            var la = Math.hypot(da.x, da.y), lb = Math.hypot(db.x, db.y);
+            if (!(la > 1e-9) || !(lb > 1e-9)) continue;
+            var dot = (da.x / la) * (db.x / lb) + (da.y / la) * (db.y / lb);
+            if (dot < -0.5) return false;   // more than 120°: a reversal, not a curve or a square corner
+        }
+        return true;
+    }
+    function pathContinuous(graph, path) {
+        return !!(path && path.segments && path.segments.length && segsContinuous(graph, path.segments));
+    }
+
+    // Route from a train: heading out first (keep the lead engine in front, including a loop or wye),
+    // then (if opts.allowReverse) backing up only when no forward route exists. Flip direction is
+    // applied by the caller (route from the other end). Ties and unknown heading keep heading out.
     // from: { x, y, hx, hy } position plus heading vector (world xy); dest: { x, y } or a snapped spot.
     function routeFrom(graph, from, dest, opts) {
         opts = opts || {};
@@ -492,27 +526,21 @@
         if (!s0) return { error: "no track near the train" };
         var d0 = dest.geom != null ? dest : snap(graph, dest.x, dest.y, { maxDist: opts.maxDestSnap == null ? 20000 : opts.maxDestSnap, stateOf: opts.stateOf });
         if (!d0) return { error: "no track near the destination" };
-        var tg = tangentAt(graph, s0);
-        var dot = tg.x * (from.hx || 0) + tg.y * (from.hy || 0);
         var found = null;
-        if (!(from.hx || from.hy)) {
+        var fwdDir = headingDir(graph, s0, from);
+        if (fwdDir == null) {
             var either = [1, -1];
             for (var e = 0; e < either.length; e++) {
                 var pe = findPath(graph, { geom: s0.geom, spline: s0.spline, key: s0.key, t: s0.t, dir: either[e] }, d0);
-                if (pe && (!found || pe.length < found.length)) { found = pe; found.reversed = false; }
+                if (pe && pathContinuous(graph, pe) && (!found || pe.length < found.length)) { found = pe; found.reversed = false; }
             }
         } else {
-            var fwdDir = dot >= 0 ? 1 : -1;
             var fwd = findPath(graph, { geom: s0.geom, spline: s0.spline, key: s0.key, t: s0.t, dir: fwdDir }, d0);
-            var rev = null;
-            if (opts.allowReverse) rev = findPath(graph, { geom: s0.geom, spline: s0.spline, key: s0.key, t: s0.t, dir: -fwdDir }, d0);
-            if (fwd && rev) {
-                var trainCm = opts.trainCm > 0 ? opts.trainCm : 0;
-                var revTravel = Math.max(0, rev.length - trainCm);
-                if (revTravel + 50 < fwd.length) { found = rev; found.reversed = true; }
-                else { found = fwd; found.reversed = false; }
-            } else if (fwd) { found = fwd; found.reversed = false; }
-            else if (rev) { found = rev; found.reversed = true; }
+            if (fwd && pathContinuous(graph, fwd)) { found = fwd; found.reversed = false; }
+            else if (opts.allowReverse) {
+                var rev = findPath(graph, { geom: s0.geom, spline: s0.spline, key: s0.key, t: s0.t, dir: -fwdDir }, d0);
+                if (rev && pathContinuous(graph, rev)) { found = rev; found.reversed = true; }
+            }
         }
         if (!found) return { error: "no drivable route from the train to there", start: s0, dest: d0 };
         found.start = s0; found.dest = d0; found.ms = Date.now() - t0;
@@ -596,8 +624,9 @@
     }
 
     // Route start -> hops[0] -> ... -> hops[n-1], carrying arrival direction across pass-through hops.
-    // hops: [{ spot, destDir? }]. If a hop can be entered either way, both orientations are tried and the
-    // one that lets the rest of the chain succeed (then the shorter total) wins.
+    // hops: [{ spot, destDir? }]. Start direction is fixed for the whole chain (no mid-leg reverse).
+    // If a hop can be entered either way, both arrival orientations are tried and the one that lets
+    // the rest of the chain succeed (then the shorter total) wins.
     function chainHops(graph, startSpot, startDir, hops) {
         if (!hops.length) return { length: 0, segments: [], switches: [], arrive: startDir };
         function rec(i, spot, dir, accPaths, accLen) {
@@ -607,7 +636,7 @@
             var best = null;
             for (var k = 0; k < tryDirs.length; k++) {
                 var path = pathFrom(graph, spot, dir, hop.spot, tryDirs[k]);
-                if (!path) continue;
+                if (!path || !pathContinuous(graph, path)) continue;
                 var ad = arriveDir(path);
                 if (last) {
                     var tot = accLen + path.length;
@@ -627,14 +656,37 @@
         }
         if (!found) return null;
         var joined = concatPaths(found.paths);
+        if (!pathContinuous(graph, joined)) return null;
         joined.arrive = found.arrive;
         joined.paths = found.paths;
         return joined;
     }
 
+    // First driving leg: heading out through every hop, then (if allowReverse) backing up only when
+    // no forward chain exists. Does not flip start direction just to arrive at a waypoint the other way.
+    function chainFromTrain(graph, s0, from, hops, opts) {
+        var fwdDir = headingDir(graph, s0, from);
+        function tryDir(dir, reversed) {
+            var chained = chainHops(graph, s0, dir, hops);
+            if (!chained) return null;
+            chained.reversed = !!reversed;
+            return chained;
+        }
+        if (fwdDir == null) {
+            var a = tryDir(1, false), b = tryDir(-1, false);
+            if (a && b) return a.length <= b.length ? a : b;
+            return a || b;
+        }
+        var fwd = tryDir(fwdDir, false);
+        if (fwd) return fwd;
+        if (opts && opts.allowReverse) return tryDir(-fwdDir, true);
+        return null;
+    }
+
     // Route via waypoints. opts.waypoints: [{ x, y, reverse, spot?, label?, snapCm? }, ...]
-    // Pass-through waypoints steer the path and keep the arrival direction. A stop-and-reverse waypoint
-    // ends a driving leg; the next leg starts from the other end of the consist (opts.trainCm back along
+    // Pass-through waypoints steer the path and keep the arrival direction. The first leg heads out
+    // whenever a forward chain exists (same rule as routeFrom). A stop-and-reverse waypoint ends a
+    // driving leg; the next leg starts from the other end of the consist (opts.trainCm back along
     // the arrival path) heading the opposite way.
     // Returns the same shape as routeFrom, plus legs[] (one per driving leg) and waypoints[].
     function routeVia(graph, from, dest, opts) {
@@ -687,41 +739,21 @@
             });
             var joined = null;
             if (gi === 0) {
-                // First hop uses routeFrom (heading out vs backing); later hops in this leg carry direction.
-                var firstTarget = hops[0].spot;
-                var first = routeFrom(graph, fromHead, firstTarget, opts);
-                if (first.error) return { error: hops.length === 1 && group[0].dest ? first.error : ("no drivable route to waypoint 1"), start: s0, dest: d0 };
-                firstReversed = !!first.reversed;
-                if (hops.length === 1) {
-                    joined = { length: first.length, segments: first.segments, switches: first.switches, visited: first.visited,
-                        arrive: arriveDir(first), reversed: firstReversed };
-                } else {
-                    var ad0 = arriveDir(first);
-                    var restHops = hops.slice(1);
-                    var rest = chainHops(graph, hops[0].spot, ad0, restHops);
-                    if (!rest) {
-                        // Try the other arrival orientation at the first waypoint.
-                        var altDir = -ad0;
-                        var altFirst = pathFrom(graph, s0, first.reversed ? -startDirOf(first) : startDirOf(first), firstTarget, altDir);
-                        if (!altFirst) {
-                            var otherStart = startDirOf(first) * -1;
-                            altFirst = pathFrom(graph, s0, otherStart, firstTarget, altDir);
-                        }
-                        if (altFirst) {
-                            rest = chainHops(graph, hops[0].spot, arriveDir(altFirst), restHops);
-                            if (rest) first = altFirst;
-                        }
-                    }
-                    if (!rest) return { error: "no drivable route through the waypoints", start: s0, dest: d0 };
-                    joined = concatPaths([first].concat(rest.paths || []));
-                    joined.arrive = rest.arrive;
-                    joined.reversed = firstReversed;
+                // Whole first leg is one chain: heading out first, backing only when no forward chain exists.
+                joined = chainFromTrain(graph, s0, fromHead, hops, opts);
+                if (!joined) {
+                    return { error: hops.length === 1 && group[0].dest ? "no drivable route from the train to there" : "no drivable route through the waypoints",
+                        start: s0, dest: d0 };
                 }
+                firstReversed = !!joined.reversed;
             } else {
                 var chained = chainHops(graph, fromSpot, fromSpot.dir, hops);
                 if (!chained) return { error: "no drivable route after reversing at waypoint", start: s0, dest: d0 };
                 joined = chained;
                 joined.reversed = false;
+            }
+            if (!segsContinuous(graph, joined.segments)) {
+                return { error: "route is not continuous through the waypoints", start: s0, dest: d0 };
             }
             var lastWp = null;
             for (var gj = group.length - 1; gj >= 0; gj--) if (!group[gj].dest) { lastWp = group[gj]; break; }
@@ -968,6 +1000,7 @@
         CM_PER_FT: CM_PER_FT, GRADE_GENTLE: GRADE_GENTLE, GRADE_MODERATE: GRADE_MODERATE,
         buildGraph: buildGraph, snap: snap, tangentAt: tangentAt, findPath: findPath, routeFrom: routeFrom,
         routeVia: routeVia, arriveDir: arriveDir, concatPaths: concatPaths, walkBackFromEnd: walkBackFromEnd,
+        pathContinuous: pathContinuous,
         switchPlan: switchPlan, gradeProfile: gradeProfile, exceedRanges: exceedRanges, gradeBand: gradeBand,
         curveAt: curveAt, fmtDist: fmtDist, fmtFt: fmtFt, legState: legState,
         trackIds: trackIds, sharedTracks: sharedTracks, conflictingSwitches: conflictingSwitches, routeOverlap: routeOverlap,
